@@ -54,16 +54,32 @@ router.get('/', async (req, res, next) => {
     }
 
     // Breach rate per officer: breached / handled.
+    // Defect 6 — what is actually counted (now stated in the response
+    // itself, see breach_rate_definition below): "handled" is EVERY
+    // grievance currently assigned to the officer — open, resolved and
+    // closed, all levels, all time — and "breached" counts grievances
+    // with breached=true, attributed ONCE to their CURRENT officer.
+    // That is why a single breached grievance can give a small-denominator
+    // officer 50% or 100%: e.g. 1 breached of 2 handled = 50%, 1 of 1 =
+    // 100%. It is not a second breach. The breached counts across
+    // officers always sum to totals.breached (same snapshot, single
+    // attribution), and the per-officer breakdown below makes that
+    // auditable. A breach that happened at an earlier level stays with
+    // the current officer after escalation — the label says so.
     const perOfficer = {};
     for (const g of all) {
       const key = g.current_officer_name || 'Unassigned';
-      perOfficer[key] = perOfficer[key] || { handled: 0, breached: 0 };
+      perOfficer[key] = perOfficer[key] || { handled: 0, breached: 0, handled_open: 0, handled_resolved_closed: 0 };
       perOfficer[key].handled++;
+      if (['Resolved', 'Closed'].includes(g.status)) perOfficer[key].handled_resolved_closed++;
+      else perOfficer[key].handled_open++;
       if (g.breached) perOfficer[key].breached++;
     }
     const breachRate = Object.entries(perOfficer).map(([officer, v]) => ({
       officer,
       handled: v.handled,
+      handled_open: v.handled_open,
+      handled_resolved_closed: v.handled_resolved_closed,
       breached: v.breached,
       rate: v.handled ? +(100 * v.breached / v.handled).toFixed(1) : 0,
     }));
@@ -97,6 +113,7 @@ router.get('/', async (req, res, next) => {
       open_by_category: byCategory,
       ageing_buckets_working_days: buckets,
       breach_rate_per_officer: breachRate,
+      breach_rate_definition: 'Breached ÷ handled, per officer. Handled = every grievance currently assigned to that officer (open, resolved and closed, all levels, all time). Breached counts grievances flagged breached, attributed once to their current officer, so the breached counts across officers sum to totals.breached. A breach that occurred at an earlier level stays with the current officer after escalation.',
       avg_resolution_time_working_days: avgResolutionDays,
       oldest_open: open
         .sort((a, b) => new Date(a.submitted_at) - new Date(b.submitted_at))

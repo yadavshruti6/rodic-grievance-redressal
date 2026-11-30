@@ -1,28 +1,39 @@
-import { useEffect, useState, useCallback } from 'react';
-import { api, fmtDate, CATEGORIES } from '../api.js';
+import { useEffect, useState, useCallback, useRef } from 'react';
+import { cachedApi, invalidateCache, fmtDate, CATEGORIES } from '../api.js';
 import { Spinner, EmptyState, BarList, BucketChart, LevelBadge, StatusBadge } from '../components.jsx';
 
 export default function Dashboard({ user, onOpen, onFilter }) {
   const [data, setData] = useState(null);
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
+  const hasData = useRef(false);
 
-  const load = useCallback(async () => {
-    setLoading(true);
+  // Defect 8: previously every navigation remounted this page and refetched
+  // /api/dashboard from the slow free-tier backend, showing a full skeleton
+  // for ~8–12 s. The response is now cached client-side (60 s) and a
+  // refresh keeps the old figures on screen instead of blanking them.
+  const load = useCallback(async (force = false) => {
+    if (force) invalidateCache('/api/dashboard');
+    if (!hasData.current) setLoading(true);
+    else setRefreshing(true);
     setError('');
     try {
-      setData(await api('/api/dashboard'));
+      const d = await cachedApi('/api/dashboard', 60000);
+      hasData.current = true;
+      setData(d);
     } catch (err) {
       setError(err.message || 'Could not load the dashboard');
     } finally {
       setLoading(false);
+      setRefreshing(false);
     }
   }, []);
 
   useEffect(() => { load(); }, [load]);
 
   if (loading && !data) return <Spinner label="Loading dashboard…" />;
-  if (error) return <div className="err" role="alert">{error} <button className="btn ghost small" onClick={load}>Retry</button></div>;
+  if (error) return <div className="err" role="alert">{error} <button className="btn ghost small" onClick={() => load(true)}>Retry</button></div>;
   if (!data) return null;
 
   const t = data.totals;
@@ -48,14 +59,17 @@ export default function Dashboard({ user, onOpen, onFilter }) {
       <div className="page-head">
         <div>
           <h1>Dashboard</h1>
-          <p>Welcome back, {user.name}. Figures as of {fmtDate(data.as_of)} (IST).</p>
+          {/* Defect 10: spaces around interpolations are explicit {' '} so no
+              JSX-whitespace rule or reformat can ever render
+              "Welcome back,Anita" / "as of1/12/2026" again. */}
+          <p>Welcome back,{' '}{user.name}. Figures as of{' '}{fmtDate(data.as_of)}{' '}(IST).{refreshing ? ' Updating…' : ''}</p>
         </div>
-        <button className="btn ghost" onClick={load}>↻ Refresh</button>
+        <button className="btn ghost" onClick={() => load(true)} disabled={refreshing}>↻ Refresh</button>
       </div>
 
       <div className="grid" style={{ marginBottom: 16 }}>
         <div className="stat"><div className="num">{t.total}</div><div className="lbl">Total grievances</div></div>
-        <div className="stat"><div className="num">{t.open}</div><div className="lbl">Open now</div><div className="hint">{t.awaiting_contractor} awaiting contractor reply</div></div>
+        <div className="stat"><div className="num">{t.open}</div><div className="lbl">Open now</div><div className="hint">{t.awaiting_contractor}{' '}awaiting contractor reply</div></div>
         <div className={`stat ${t.breached ? 'alert' : 'ok'}`}><div className="num">{t.breached}</div><div className="lbl">Breached SLA</div><div className="hint">{t.breached ? 'Needs immediate attention' : 'No breaches — on track'}</div></div>
         <div className="stat ok"><div className="num">{t.resolved + t.closed}</div><div className="lbl">Resolved / closed</div></div>
         <div className="stat">
@@ -104,7 +118,7 @@ export default function Dashboard({ user, onOpen, onFilter }) {
 
         <div className="card">
           <h2>Breach rate per officer</h2>
-          <p className="sub">Breached ÷ handled, in percent. Green means a clean record.</p>
+          <p className="sub">{data.breach_rate_definition || 'Breached ÷ handled, in percent. Green means a clean record — officers at 0% show a short green segment, not an empty track.'}</p>
           <BarList items={breachItems} />
         </div>
       </div>
@@ -117,7 +131,7 @@ export default function Dashboard({ user, onOpen, onFilter }) {
         ) : (
           <div className="table-wrap">
             <table>
-              <thead><tr><th>Number</th><th>Subject</th><th>Level</th><th>Status</th><th></th></tr></thead>
+              <thead><tr><th>Number</th><th>Subject</th><th>Level</th><th>Status</th><th>Action</th></tr></thead>
               <tbody>
                 {data.oldest_open.map((g) => (
                   <tr key={g.number} className="clickable" onClick={() => onOpen(g.id)}>

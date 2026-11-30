@@ -1,6 +1,39 @@
 import { useEffect, useState, useCallback } from 'react';
-import { api, fmtDate, fmtDay, CATEGORIES, roleLabel } from '../api.js';
+import { api, getLastServerTime, fmtDate, fmtDay, CATEGORIES, roleLabel } from '../api.js';
 import { Spinner, EmptyState } from '../components.jsx';
+
+/** Format a Date as a `datetime-local` value in IST (for the test-clock input). */
+function toDateTimeLocalIST(d) {
+  if (!d || Number.isNaN(d.getTime())) return '';
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Kolkata', year: 'numeric', month: '2-digit', day: '2-digit',
+    hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
+  }).formatToParts(d);
+  const get = (t) => parts.find((p) => p.type === t)?.value;
+  return `${get('year')}-${get('month')}-${get('day')}T${get('hour')}:${get('minute')}`;
+}
+
+/** Parse a pasted date string into YYYY-MM-DD (defect 16). Accepts ISO
+ * (2026-12-25), Indian DD/MM/YYYY and DD-MM-YYYY, and unambiguous
+ * MM/DD/YYYY (first part ≤ 12 while the second is > 12). Returns '' if
+ * it cannot be parsed. */
+function parsePastedDate(text) {
+  const s = String(text || '').trim();
+  if (!s) return '';
+  let m = s.match(/^(\d{4})-(\d{1,2})-(\d{1,2})$/);
+  if (m) return `${m[1]}-${m[2].padStart(2, '0')}-${m[3].padStart(2, '0')}`;
+  m = s.match(/^(\d{1,2})[/.-](\d{1,2})[/.-](\d{4})$/);
+  if (m) {
+    const a = Number(m[1]);
+    const b = Number(m[2]);
+    // Indian DD/MM/YYYY is the default; MM/DD/YYYY only when it is the
+    // only reading that makes sense (first ≤ 12, second > 12).
+    const [day, month] = a > 12 || b <= 12 ? [a, b] : [b, a];
+    if (day < 1 || day > 31 || month < 1 || month > 12) return '';
+    return `${m[3]}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+  }
+  return '';
+}
 
 export default function Admin() {
   const [tab, setTab] = useState('routing');
@@ -18,6 +51,19 @@ export default function Admin() {
   const [holForm, setHolForm] = useState({ day: '', label: '' });
   const [clockForm, setClockForm] = useState({ enabled: false, value: '' });
   const [busy, setBusy] = useState(false);
+  // Defect 17: the server's current time, read from the Date header of the
+  // last API response (api.js captures it). Shown on the Test clock tab so
+  // the screen is never empty — even when no test clock is set.
+  const [serverTime, setServerTime] = useState(null);
+
+  const refreshServerTime = useCallback(async () => {
+    try {
+      const c = await api('/api/admin/test-clock');
+      setClock(c);
+      setClockForm({ enabled: !!c.enabled, value: c.value ? c.value.slice(0, 16) : '' });
+      setServerTime(getLastServerTime());
+    } catch { /* keep the last known server time */ }
+  }, []);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -32,6 +78,7 @@ export default function Admin() {
       ]);
       setRules(r); setHolidays(h); setUsers(u); setPackages(p); setClock(c);
       setClockForm({ enabled: !!c.enabled, value: c.value ? c.value.slice(0, 16) : '' });
+      setServerTime(getLastServerTime());
     } catch (err) {
       setError(err.message || 'Could not load admin data');
     } finally {
@@ -68,10 +115,17 @@ export default function Admin() {
     e.preventDefault();
     setBusy(true); setError(''); setNotice('');
     try {
-      await api('/api/admin/holidays', { method: 'POST', body: holForm });
+      // Defect 16: the old code reset the form and then awaited a full
+      // load(), which set loading=true and unmounted the whole Admin page
+      // behind a "Loading admin…" spinner — the form remounted with an
+      // empty date input shown in the browser's invalid styling, and the
+      // remount also lost paste/focus state. The POST returns the saved
+      // holiday row, so append it locally and reset the form in place:
+      // no remount, no invalid styling, and the date field stays usable.
+      const created = await api('/api/admin/holidays', { method: 'POST', body: holForm });
+      setHolidays((prev) => [...prev, created].sort((a, b) => String(a.day).localeCompare(String(b.day))));
       setHolForm({ day: '', label: '' });
       setNotice('Holiday saved — the SLA calculator skips it from now on.');
-      await load();
     } catch (err) { setError(err.message); } finally { setBusy(false); }
   };
 
@@ -80,9 +134,20 @@ export default function Admin() {
     setBusy(true);
     try {
       await api(`/api/admin/holidays/${id}`, { method: 'DELETE' });
+      setHolidays((prev) => prev.filter((h) => h.id !== id));
       setNotice('Holiday deleted.');
-      await load();
     } catch (err) { setError(err.message); } finally { setBusy(false); }
+  };
+
+  // Defect 16 (paste): native date inputs reject pasted text that is not
+  // already ISO in some browsers. Accept a pasted date in ISO or Indian
+  // DD/MM/YYYY form and normalise it into the input instead of blocking it.
+  const onHolidayDatePaste = (e) => {
+    const pasted = (e.clipboardData || window.clipboardData)?.getData('text') || '';
+    const parsed = parsePastedDate(pasted);
+    if (!parsed) return; // let the browser handle anything else normally
+    e.preventDefault();
+    setHolForm((prev) => ({ ...prev, day: parsed }));
   };
 
   const saveClock = async (e) => {
@@ -215,7 +280,7 @@ export default function Admin() {
           <p className="sub">Days the SLA clock skips, in addition to Sundays and 2nd / 4th Saturdays.</p>
           <div className="table-wrap">
             <table>
-              <thead><tr><th>Date</th><th>Label</th><th></th></tr></thead>
+              <thead><tr><th>Date</th><th>Label</th><th>Action</th></tr></thead>
               <tbody>
                 {holidays.map((h) => (
                   <tr key={h.id}>
@@ -232,7 +297,8 @@ export default function Admin() {
             <div className="row">
               <div>
                 <label htmlFor="h-day">Date</label>
-                <input id="h-day" type="date" value={holForm.day} onChange={(e) => setHolForm({ ...holForm, day: e.target.value })} required />
+                <input id="h-day" type="date" value={holForm.day} onChange={(e) => setHolForm({ ...holForm, day: e.target.value })} onPaste={onHolidayDatePaste} placeholder="YYYY-MM-DD" required />
+                <p className="muted" style={{ margin: '4px 0 0' }}>Tip: you can also paste a date (YYYY-MM-DD or DD/MM/YYYY).</p>
               </div>
               <div>
                 <label htmlFor="h-label">Label</label>
@@ -252,18 +318,49 @@ export default function Admin() {
           <p className="sub">
             Move the server clock forward to verify SLA expiry and escalation without waiting days.
             Every deadline and every sweep uses this time while it is enabled.
-            {clock?.enabled ? <><br /><strong>Currently set to {fmtDate(clock.value)} IST.</strong></> : <><br />Currently off — the server uses real time.</>}
           </p>
+          {/* Defect 17: the old screen showed nothing but an empty, disabled
+              "Test server time" field when no test clock was set. The current
+              server time and the effective time in use are now always shown.
+              Server time comes from the Date header of the last API response
+              (api.js captures it) — no new backend endpoint was needed.
+              Note: the backend ignores the test clock in production
+              (backend/src/clock.js honours it only outside production), so
+              on the live deployment the effective time is always real time. */}
+          <dl className="kv" style={{ margin: '0 0 12px' }}>
+            <dt>Current server time</dt>
+            <dd><strong>{serverTime ? fmtDate(serverTime) : '—'}</strong>{' '}IST{!serverTime ? ' (loading…)' : ''}</dd>
+            <dt>Effective time in use</dt>
+            <dd>
+              {clock?.enabled && clock?.value
+                ? <><strong>{fmtDate(clock.value)}</strong>{' '}IST — test clock is ON</>
+                : <>{serverTime ? fmtDate(serverTime) : '—'}{' '}IST — test clock is OFF, server uses real time</>}
+            </dd>
+            <dt>Test clock status</dt>
+            <dd>{clock?.enabled ? `Enabled — set to ${fmtDate(clock.value)} IST.` : 'Off — the server uses real time.'}</dd>
+          </dl>
+          <div className="btn-row" style={{ marginTop: 0, marginBottom: 12 }}>
+            <button className="btn ghost small" type="button" onClick={refreshServerTime} disabled={busy}>↻ Refresh server time</button>
+          </div>
           <form onSubmit={saveClock}>
             <label style={{ display: 'flex', gap: 8, alignItems: 'center', fontWeight: 500, color: 'var(--text)' }}>
               <input type="checkbox" style={{ width: 'auto' }} checked={clockForm.enabled}
-                onChange={(e) => setClockForm({ ...clockForm, enabled: e.target.checked })} />
+                onChange={(e) => {
+                  const enabled = e.target.checked;
+                  // Prefill with the current server time so the field is
+                  // never left empty when the test clock is switched on.
+                  setClockForm((prev) => ({
+                    enabled,
+                    value: enabled && !prev.value ? toDateTimeLocalIST(serverTime || new Date()) : prev.value,
+                  }));
+                }} />
               Enable test clock
             </label>
-            <label htmlFor="clock-val">Server time (IST)</label>
+            <label htmlFor="clock-val">Test server time (IST)</label>
             <input id="clock-val" type="datetime-local" value={clockForm.value}
               disabled={!clockForm.enabled}
               onChange={(e) => setClockForm({ ...clockForm, value: e.target.value })} />
+            {!clockForm.enabled && <p className="muted" style={{ margin: '4px 0 0' }}>Tick “Enable test clock” to set a test time — the field stays disabled until then, by design.</p>}
             <div className="btn-row">
               <button className="btn" type="submit" disabled={busy}>Save test clock</button>
               <button className="btn ghost" type="button" disabled={busy} onClick={() => runSweep()}>Run sweep with this time</button>

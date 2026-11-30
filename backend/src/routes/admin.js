@@ -30,6 +30,27 @@ router.post('/routing', async (req, res, next) => {
     if (!category || !package_id || !level1_officer_id) {
       return res.status(400).json({ error: 'category, package_id and level1_officer_id are required' });
     }
+    // Defect 4: re-saving an existing combination silently created a
+    // second identical row. The same category + package + officer chain
+    // (NULL levels compare equal via IS NOT DISTINCT FROM) is a
+    // duplicate — reject it with a clear 409. A matching DB unique
+    // index (schema.sql, idx_routing_rules_unique_chain) backs this up;
+    // a race that slips past the check surfaces as 23505, also a 409.
+    const { rows: existing } = await pool.query(
+      `SELECT id FROM routing_rules
+        WHERE category = $1 AND package_id = $2
+          AND level1_officer_id IS NOT DISTINCT FROM $3
+          AND level2_officer_id IS NOT DISTINCT FROM $4
+          AND level3_officer_id IS NOT DISTINCT FROM $5`,
+      [category, package_id, level1_officer_id, level2_officer_id || null,
+       level3_officer_id || null]
+    );
+    if (existing[0]) {
+      return res.status(409).json({
+        error: `A routing rule for this category + package with the same officer chain already exists (rule #${existing[0].id}). Change an officer to create a new rule.`,
+        existing_rule_id: existing[0].id,
+      });
+    }
     const { rows: [rule] } = await pool.query(
       `INSERT INTO routing_rules
          (category, package_id, level1_officer_id, level2_officer_id, level3_officer_id, created_by)
@@ -39,7 +60,14 @@ router.post('/routing', async (req, res, next) => {
     );
     // Applies only to NEW grievances: existing ones keep their snapshot.
     res.status(201).json({ ...rule, note: 'Applies only to grievances raised after this change.' });
-  } catch (err) { next(err); }
+  } catch (err) {
+    if (err.code === '23505') {
+      return res.status(409).json({
+        error: 'A routing rule for this category + package with the same officer chain already exists. Change an officer to create a new rule.',
+      });
+    }
+    next(err);
+  }
 });
 
 // ------------------------------------------------------------ holidays

@@ -58,6 +58,13 @@ function officerForLevel(g, level) {
   return g.level3_officer_id;
 }
 
+/** All admin user ids — admins are notified of escalations, breaches
+ * and auto-closes (defect 3: previously they received none of these). */
+async function adminIds(client) {
+  const { rows } = await client.query("SELECT id FROM users WHERE role = 'admin'");
+  return rows.map((r) => r.id);
+}
+
 /**
  * One sweep pass. Returns { escalated, breached, autoClosed, skipped }.
  * `nowOverride` is used by tests to inject a fixed time.
@@ -101,7 +108,7 @@ export async function runEscalationSweep(nowOverride) {
             [g.id, now]
           );
           await audit(client, g.id, null, 'auto_close', 'status', 'Resolved', 'Closed');
-          await notify(client, [g.raised_by_id, officerForLevel(g, g.level)], g.id,
+          await notify(client, [g.raised_by_id, officerForLevel(g, g.level), ...(await adminIds(client))], g.id,
             'auto_closed', `Grievance ${g.number} auto-closed`,
             `No reply within ${AUTO_CLOSE_DAYS} working days of the resolution, so the grievance was closed automatically.`);
           result.autoClosed.push(g.number);
@@ -140,7 +147,7 @@ export async function runEscalationSweep(nowOverride) {
         await audit(client, g.id, null, 'escalate', 'level', String(fromLevel), String(toLevel));
         await audit(client, g.id, null, 'escalate', 'resolve_deadline',
           new Date(g.resolve_deadline).toISOString(), newDeadline.toISOString());
-        await notify(client, [g.raised_by_id, newOfficer, officerForLevel(g, fromLevel)], g.id,
+        await notify(client, [g.raised_by_id, newOfficer, officerForLevel(g, fromLevel), ...(await adminIds(client))], g.id,
           'escalated', `Grievance ${g.number} escalated to Level ${toLevel}`,
           `The deadline passed without action, so the grievance moved from Level ${fromLevel} to Level ${toLevel}. New deadline: ${newDeadline.toISOString()}.`);
         result.escalated.push({ number: g.number, from: fromLevel, to: toLevel });
@@ -150,7 +157,10 @@ export async function runEscalationSweep(nowOverride) {
           [g.id, now]
         );
         await audit(client, g.id, null, 'breach', 'breached', 'false', 'true');
-        await notify(client, [g.raised_by_id, officerForLevel(g, 3)], g.id,
+        // Defect 3: a breach previously notified only the contractor and
+        // the L3 officer — never the admin, even though the admin list
+        // is supposed to show it. Admins are added here too.
+        await notify(client, [g.raised_by_id, officerForLevel(g, 3), ...(await adminIds(client))], g.id,
           'breached', `Grievance ${g.number} breached`,
           'The Level 3 deadline passed without resolution. The grievance is marked Breached.');
         result.breached.push(g.number);

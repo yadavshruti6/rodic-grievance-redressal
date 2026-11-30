@@ -1,5 +1,5 @@
-import { useEffect, useState, useCallback } from 'react';
-import { api, getToken, fmtDate, fmtDay } from '../api.js';
+import { useEffect, useState, useCallback, useRef } from 'react';
+import { api, cachedApi, invalidateCache, getToken, fmtDate, fmtDay } from '../api.js';
 import { Spinner, EmptyState, StatusBadge, LevelBadge, CategoryLabel } from '../components.jsx';
 
 const ACTION_LABELS = {
@@ -34,15 +34,31 @@ export default function GrievanceDetail({ user, id, onBack, onOpen }) {
 
   const isContractor = user.role === 'contractor';
   const isOfficer = user.role.startsWith('officer') || user.role === 'admin';
+  const hasData = useRef(false);
+  const loadedId = useRef(null);
 
+  // Defect 8: previously every navigation refetched detail + audit from the
+  // slow backend and showed a full "Loading grievance…" skeleton, and adding
+  // a note re-ran that full load (flashing the skeleton again). Detail/audit
+  // are now cached briefly (15 s), a refresh keeps the loaded grievance on
+  // screen, and notes/attachments update local state instead of refetching.
   const load = useCallback(async () => {
-    setLoading(true);
+    // A different grievance id must never keep showing the previous one's
+    // data while the new one loads — clear and show the spinner for it.
+    if (loadedId.current !== id) {
+      loadedId.current = id;
+      hasData.current = false;
+      setG(null);
+      setAudit([]);
+    }
+    if (!hasData.current) setLoading(true);
     setError('');
     try {
       const [detail, auditRows] = await Promise.all([
-        api(`/api/grievances/${id}`),
-        api(`/api/grievances/${id}/audit`),
+        cachedApi(`/api/grievances/${id}`, 15000),
+        cachedApi(`/api/grievances/${id}/audit`, 15000),
       ]);
+      hasData.current = true;
       setG(detail);
       setAudit(auditRows);
     } catch (err) {
@@ -63,8 +79,11 @@ export default function GrievanceDetail({ user, id, onBack, onOpen }) {
         method: 'POST',
         body: { to, reply: to === 'Resolved' ? reason : undefined, reason: to === 'Resolved' ? undefined : reason || undefined },
       });
-      setG(updated);
+      // The status endpoint serialises the grievance without notes /
+      // attachments — keep the ones already on screen instead of wiping them.
+      setG((prev) => ({ ...updated, notes: prev?.notes ?? [], attachments: prev?.attachments ?? [] }));
       setReason('');
+      invalidateCache(`/api/grievances/${id}`);
       setAudit(await api(`/api/grievances/${id}/audit`));
       setNotice(`Status changed to “${to}”.`);
     } catch (err) {
@@ -80,14 +99,21 @@ export default function GrievanceDetail({ user, id, onBack, onOpen }) {
     setBusy(true);
     setError('');
     try {
-      await api(`/api/grievances/${id}/notes`, {
+      // The create-note endpoint returns the saved note row (without
+      // author_name) — append it locally instead of refetching the whole
+      // grievance (defect 8: no more full "Loading grievance…" flash).
+      const created = await api(`/api/grievances/${id}/notes`, {
         method: 'POST',
         body: { body: noteBody.trim(), is_internal: noteInternal },
       });
+      setG((prev) => (prev ? {
+        ...prev,
+        notes: [...(prev.notes || []), { ...created, author_name: user.name }],
+      } : prev));
+      invalidateCache(`/api/grievances/${id}`);
       setNoteBody('');
       setNoteInternal(false);
       setNotice(noteInternal ? 'Internal note added — contractors cannot see it.' : 'Note added.');
-      await load();
     } catch (err) {
       setError(err.message || 'Could not add the note');
     } finally {
@@ -104,12 +130,18 @@ export default function GrievanceDetail({ user, id, onBack, onOpen }) {
       const form = new FormData();
       form.append('file', file);
       form.append('is_internal', String(fileInternal));
-      await api(`/api/grievances/${id}/attachments`, { method: 'POST', form });
+      // Append the returned attachment row locally (defect 8) instead of a
+      // full refetch; the upload endpoint returns the saved row.
+      const created = await api(`/api/grievances/${id}/attachments`, { method: 'POST', form });
+      setG((prev) => (prev ? {
+        ...prev,
+        attachments: [...(prev.attachments || []), created],
+      } : prev));
+      invalidateCache(`/api/grievances/${id}`);
       setFile(null);
       setFileInternal(false);
       e.target.reset();
       setNotice(fileInternal ? 'Internal attachment uploaded — contractors cannot see or download it.' : 'Attachment uploaded.');
-      await load();
     } catch (err) {
       setError(err.message || 'Upload failed');
     } finally {
@@ -139,7 +171,15 @@ export default function GrievanceDetail({ user, id, onBack, onOpen }) {
   if (error && !g) return <div className="err" role="alert">{error} <button className="btn ghost small" onClick={load}>Retry</button></div>;
   if (!g) return null;
 
+  // Defect 5 (frontend part): the old code showed "moved by paused days"
+  // whenever the current deadline differed from the original — but a
+  // deadline also moves when a grievance is REOPENED (fresh resolve window),
+  // which has nothing to do with pausing. That produced the contradiction
+  // "Deadline moved by paused days" + "Clock paused: Never paused". Only
+  // attribute the move to paused days when days were actually paused.
   const moved = g.original_resolve_deadline && g.resolve_deadline !== g.original_resolve_deadline;
+  const pausedDays = g.total_paused_working_days || 0;
+  const currentlyPaused = !!g.pause_start_date || !!g.paused_at;
   const flowIdx = FLOW.indexOf(g.status === 'Reopened' ? 'Under review' : g.status);
   const isResolved = g.status === 'Resolved';
 
@@ -149,7 +189,7 @@ export default function GrievanceDetail({ user, id, onBack, onOpen }) {
       <div className="page-head" style={{ marginTop: 12 }}>
         <div>
           <h1>{g.number} — {g.subject}</h1>
-          <p>{g.company_name} · {g.package_code} — {g.package_name} · raised by {g.raised_by_name}</p>
+          <p>{g.company_name}{' '}·{' '}{g.package_code}{' '}—{' '}{g.package_name}{' '}· raised by{' '}{g.raised_by_name}</p>
         </div>
         <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
           <LevelBadge level={g.level} breached={g.breached} />
@@ -185,8 +225,8 @@ export default function GrievanceDetail({ user, id, onBack, onOpen }) {
             <dt>SLA clock started</dt><dd>{fmtDay(g.sla_start_date)}{g.sla_start_date && new Date(g.sla_start_date).toDateString() !== new Date(g.submitted_at).toDateString() ? ' (raised after 18:00 — counted from next working day)' : ''}</dd>
             <dt>Acknowledge by</dt><dd>{fmtDate(g.ack_deadline)}{g.acknowledged_at ? ` · acknowledged ${fmtDate(g.acknowledged_at)}` : ' · not yet acknowledged'}</dd>
             <dt>Resolve by (current)</dt><dd><strong>{fmtDate(g.resolve_deadline)}</strong></dd>
-            <dt>Resolve by (original)</dt><dd>{fmtDate(g.original_resolve_deadline)}{moved ? ' · moved by paused days' : ''}</dd>
-            <dt>Clock paused</dt><dd>{g.total_paused_working_days ? `${g.total_paused_working_days} working day(s) while awaiting contractor` : 'Never paused'}</dd>
+            <dt>Resolve by (original)</dt><dd>{fmtDate(g.original_resolve_deadline)}{moved ? (pausedDays > 0 ? ` · moved by ${pausedDays} paused working day(s)` : ' · moved — deadline was reset (e.g. reopened), not by a pause') : ''}</dd>
+            <dt>Clock paused</dt><dd>{currentlyPaused ? `Paused now — clock paused since ${fmtDay(g.pause_start_date)}${pausedDays > 0 ? ` (${pausedDays} working day(s) paused in total)` : ''}` : pausedDays > 0 ? `${pausedDays} working day(s) while awaiting contractor` : 'Never paused'}</dd>
             <dt>Age</dt><dd>{g.age_working_days != null ? `${g.age_working_days} working days` : '—'}</dd>
             <dt>Current officer</dt><dd>{g.current_officer_name || '—'}</dd>
             {g.amount_involved != null && (<><dt>Amount involved</dt><dd>₹{Number(g.amount_involved).toLocaleString('en-IN')}</dd></>)}
@@ -226,11 +266,15 @@ export default function GrievanceDetail({ user, id, onBack, onOpen }) {
 
       <div className="grid-2">
         <div className="card">
-          <h2>Notes &amp; discussion</h2>
+          {/* Defect 14: every note is now badged Internal or Public, and the
+              heading names the distinction — previously only internal notes
+              carried a badge, so a public note (e.g. on GRV-2026-0002) showed
+              no badge at all and its visibility was ambiguous. */}
+          <h2>Notes &amp; discussion — internal &amp; public</h2>
           <p className="sub">
             {isContractor
               ? 'You see only public notes. Internal notes and files are never shown to contractors.'
-              : 'Mark a note “internal” to hide it from the contractor — enforced server-side.'}
+              : 'Every note is labelled: “Internal” notes are hidden from the contractor, “Public” notes are visible to them.'}
           </p>
           {g.notes.length === 0 && <EmptyState icon="💬" title="No notes yet" text="Add the first note below." />}
           {g.notes.map((n) => (
@@ -238,7 +282,9 @@ export default function GrievanceDetail({ user, id, onBack, onOpen }) {
               <div className="meta">
                 <strong>{n.author_name}</strong>
                 <span>{fmtDate(n.created_at)}</span>
-                {n.is_internal && <span className="badge b-internal">Internal — officers only</span>}
+                {n.is_internal
+                  ? <span className="badge b-internal">Internal — officers only</span>
+                  : <span className="badge b-public">Public — visible to contractor</span>}
               </div>
               <div style={{ whiteSpace: 'pre-wrap' }}>{n.body}</div>
             </div>

@@ -64,6 +64,12 @@ CREATE TABLE IF NOT EXISTS routing_rules (
   created_by       INTEGER REFERENCES users(id),
   created_at       TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+-- Defect 4: the same category + package + officer chain must not be
+-- saved twice. NULLS NOT DISTINCT so a NULL level compares equal.
+CREATE UNIQUE INDEX IF NOT EXISTS idx_routing_rules_unique_chain
+  ON routing_rules (category, package_id, level1_officer_id, level2_officer_id, level3_officer_id)
+  NULLS NOT DISTINCT;
+CREATE INDEX IF NOT EXISTS idx_routing_rules_lookup ON routing_rules(category, package_id, effective_from DESC);
 
 -- ----------------------------------------------------------- grievances
 CREATE TABLE IF NOT EXISTS grievances (
@@ -113,6 +119,14 @@ CREATE INDEX IF NOT EXISTS idx_grievances_company ON grievances(company_id);
 CREATE INDEX IF NOT EXISTS idx_grievances_status  ON grievances(status);
 CREATE INDEX IF NOT EXISTS idx_grievances_officer ON grievances(current_officer_id);
 CREATE INDEX IF NOT EXISTS idx_grievances_deadline ON grievances(resolve_deadline, ack_deadline);
+-- Defect 8 (backend part): indexes for the filters the list, duplicate
+-- check and dashboard actually use. The composite index serves the
+-- duplicate lookup (company + package + category + submitted_at).
+CREATE INDEX IF NOT EXISTS idx_grievances_package ON grievances(package_id);
+CREATE INDEX IF NOT EXISTS idx_grievances_category ON grievances(category);
+CREATE INDEX IF NOT EXISTS idx_grievances_raised_by ON grievances(raised_by_id);
+CREATE INDEX IF NOT EXISTS idx_grievances_duplicate_lookup
+  ON grievances(company_id, package_id, category, submitted_at DESC);
 
 CREATE TABLE IF NOT EXISTS notes (
   id           SERIAL PRIMARY KEY,
@@ -147,6 +161,8 @@ CREATE TABLE IF NOT EXISTS escalations (
   created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
   UNIQUE (grievance_id, from_level)
 );
+CREATE INDEX IF NOT EXISTS idx_attachments_grievance ON attachments(grievance_id);
+CREATE INDEX IF NOT EXISTS idx_escalations_grievance ON escalations(grievance_id);
 
 -- Notifications outbox: one row per (recipient, channel). The `email`
 -- rows are the email outbox — no real email is sent in this build.
@@ -162,6 +178,7 @@ CREATE TABLE IF NOT EXISTS notifications (
   created_at   TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS idx_notifications_user ON notifications(user_id, is_read);
+CREATE INDEX IF NOT EXISTS idx_notifications_grievance ON notifications(grievance_id);
 
 -- Audit trail: append-only. A trigger blocks UPDATE/DELETE.
 CREATE TABLE IF NOT EXISTS audit_log (

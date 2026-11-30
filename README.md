@@ -23,8 +23,9 @@ the clock starts, when it pauses, and exactly what "escalate" means. The
 frontend came last, once the API could already prove every rule with a test.
 
 It is not a perfect product, and it does not pretend to be one. The auth is
-demo-grade, there is no real email, and the hosted deployment is still being
-wired up. What it does do, it does honestly: every number on the dashboard is
+demo-grade, there is no real email, and the hosted deployment is live (see
+below) on free-tier hosting, so the first request after idle can be slow.
+What it does do, it does honestly: every number on the dashboard is
 computed from the database, every deadline is produced by the same code the
 tests exercise, and every rule in the assignment maps to something you can
 click, break, and verify.
@@ -115,31 +116,34 @@ resets the demo tables, so never enable it on a database with real data).
 > Docker is **not** available in the build VM, so `docker-compose.yml` was
 > validated for syntax only. The local run below is the verified path.
 
-### Hosted deployment — status: pending (blocked, see below)
+### Hosted deployment — live
 
-The code is deployment-ready: the frontend builds to static files
-(`VITE_API_URL` points at the API), the backend is a plain Node process with
-`DATABASE_URL`, and `docker-compose.yml` runs all three services. What is
-**blocked in this session**:
+- **Live app:** <https://rodic-grievance-redressal.vercel.app/>
+- **Live API:** <https://rodic-grievance-redressal.onrender.com> (health check:
+  <https://rodic-grievance-redressal.onrender.com/api/health>)
+- **Source:** <https://github.com/yadavshruti6/rodic-grievance-redressal>
+  (branch `main`)
 
-1. **GitHub repo creation failed with 403** — the connected GitHub App
-   integration (`yadavshruti6`, via the Muse connector) returned
-   `POST https://api.github.com/user/repos: 403 Resource not accessible by
-   integration`. The App is installed only on the BoloFasal repo and cannot
-   create new repositories. **Fix (2 minutes, needs a browser):** create the
-   empty public repo `rodic-grievance-redressal` on github.com under
-   `yadavshruti6`, then install the Muse GitHub App on it. After that the
-   full source in this folder can be pushed with the connector's `push_files`.
-2. **No hosted Postgres / backend host is connected in this session**, so
-   there is no live API URL yet. Once the repo exists: deploy the backend
-   on Render Free (Web Service, `npm start`, `DATABASE_URL` from Render
-   Postgres Free) and the frontend on Vercel (`create_git_project`, root
-   `frontend/`, `VITE_API_URL` = the Render URL). The Vercel connector is
-   connected; the file-upload deploy path was ruled out because it requires
-   inlining the 270 KB JS bundle in an API call.
-3. The frontend preview deploy was **deliberately not shipped half-working**:
-   without a live API the login screen would fail on submit, so no public
-   URL is claimed until the backend is live.
+The frontend is deployed on Vercel (root `frontend/`, `VITE_API_URL` set to
+the Render API URL) and the backend on Render Free (Web Service, `npm start`,
+`DATABASE_URL` from Render Postgres Free). The demo logins below work on the
+live app.
+
+> **Live-deployment notes (please read before evaluating):**
+>
+> - **Cold start:** the Render free instance spins down after inactivity, so
+>   the first request after idle can take ~50 s or more. If the login seems
+>   stuck, wait and retry — the app itself is up.
+> - **Free database expiry:** the free Render Postgres database expires
+>   **Dec 30, 2026**. After that date the live app needs a fresh database
+>   (re-run `npm run setup` against it) or it will stop responding.
+> - **Demo accounts:** every demo account uses the password `rodic123`,
+>   published in this README for evaluation. Change these passwords before
+>   any real use; the demo-user list endpoint (`GET /api/auth/demo-users`)
+>   returns 404 in production.
+> - **Demo data:** every company, package, officer and grievance in the seed
+>   data is clearly-labelled sample data for the case-study evaluation. No
+>   real contractor or project data is included.
 
 ### Local run (verified)
 
@@ -168,7 +172,7 @@ Environment variables (see `backend/.env.example` and
 | `DATABASE_URL` | backend | `postgres://rodic:rodic@127.0.0.1:5432/rodic` | PostgreSQL connection |
 | `PORT` | backend | `4000` | API port |
 | `NODE_ENV` | backend | `development` | `development` = demo mode (demo-user list + test clock). `production` = demo-user list disabled, test clock ignored, real time only |
-| `VITE_API_URL` | frontend | _(empty)_ | Leave empty for local dev / Docker (proxied). Set to the deployed API URL for hosted frontends |
+| `VITE_API_URL` | frontend | _(empty)_ | Leave empty for local dev / Docker (proxied). Set to the deployed API URL for hosted frontends — live value: `https://rodic-grievance-redressal.onrender.com` |
 
 ## Demo logins
 
@@ -177,13 +181,13 @@ sign-in screen to fill it in.
 
 | Role | Who | Email |
 | --- | --- | --- |
-| Admin | Rodic Admin | `admin@rodic.demo` |
+| Admin | Anita Deshmukh | `admin@rodic.demo` |
 | Officer L1 | Rajesh Kumar / Meera Nair / Arjun Singh | `rajesh@rodic.demo` … |
 | Officer L2 | Vikram Malhotra / Sunita Rao | `vikram@rodic.demo` … |
 | Officer L3 | Devendra Prasad | `devendra@rodic.demo` |
-| Contractor | Rohan Mehta (Shakti Constructions) | `rohan@shakti.demo` |
-| Contractor | Kavita Sharma (Narmada Infra) | `kavita@narmada.demo` |
-| Contractor | Imran Khan (Vindhya Builders) | `imran@vindhya.demo` |
+| Contractor | Rohan Shakti (Shakti Constructions) | `rohan@shakti.demo` |
+| Contractor | Kavita Narmada (Narmada Infra) | `kavita@narmada.demo` |
+| Contractor | Imran Vindhya (Vindhya Builders) | `imran@vindhya.demo` |
 
 > Change these passwords before any real use. The demo-user list endpoint
 > (`GET /api/auth/demo-users`) returns 404 in production.

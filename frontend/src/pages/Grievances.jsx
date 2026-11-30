@@ -1,5 +1,5 @@
-import { useEffect, useState, useCallback } from 'react';
-import { api, fmtDay, CATEGORIES, STATUSES } from '../api.js';
+import { useEffect, useState, useCallback, useRef } from 'react';
+import { cachedApi, fmtDay, CATEGORIES, STATUSES } from '../api.js';
 import { Spinner, EmptyState, StatusBadge, LevelBadge, CategoryLabel } from '../components.jsx';
 
 const AGE_BUCKETS = {
@@ -20,9 +20,17 @@ export default function Grievances({ user, preset, onOpen, onNew }) {
   const [ageBucket, setAgeBucket] = useState(preset?.ageBucket || '');
   const [packages, setPackages] = useState([]);
   const [packageId, setPackageId] = useState('');
+  const [refreshing, setRefreshing] = useState(false);
+  const hasRows = useRef(false);
 
+  // Defect 8: previously every keystroke/filter change set loading=true and
+  // replaced the whole list with a full "Loading grievances…" skeleton for
+  // ~8 s. Search is debounced (350 ms, below) and refetches are now cached
+  // (30 s) and keep the current rows on screen — only the first load ever
+  // shows the full spinner; later loads show a small "Updating…" note.
   const load = useCallback(async () => {
-    setLoading(true);
+    if (!hasRows.current) setLoading(true);
+    else setRefreshing(true);
     setError('');
     try {
       const params = new URLSearchParams();
@@ -31,17 +39,19 @@ export default function Grievances({ user, preset, onOpen, onNew }) {
       if (level) params.set('level', level);
       if (packageId) params.set('package_id', packageId);
       if (q.trim()) params.set('q', q.trim());
-      const data = await api(`/api/grievances?${params.toString()}`);
+      const data = await cachedApi(`/api/grievances?${params.toString()}`, 30000);
+      hasRows.current = true;
       setRows(Array.isArray(data) ? data : []);
     } catch (err) {
       setError(err.message || 'Could not load grievances');
     } finally {
       setLoading(false);
+      setRefreshing(false);
     }
   }, [status, category, level, packageId, q]);
 
   useEffect(() => {
-    api('/api/packages').then(setPackages).catch(() => setPackages([]));
+    cachedApi('/api/packages', 300000).then(setPackages).catch(() => setPackages([]));
   }, []);
 
   useEffect(() => {
@@ -88,10 +98,10 @@ export default function Grievances({ user, preset, onOpen, onNew }) {
 
       <div className="card">
         <div className="filters">
-          <div className="field" style={{ flex: 2, minWidth: 220 }}>
+          <div className="field" style={{ flex: 2, minWidth: 260 }}>
             <label htmlFor="f-q">Search</label>
             <input id="f-q" value={q} onChange={(e) => setQ(e.target.value)}
-              placeholder="Search number or subject, e.g. GRV-2026-0001" />
+              placeholder="Search number or subject" />
           </div>
           <div className="field">
             <label htmlFor="f-status">Status</label>
@@ -137,6 +147,7 @@ export default function Grievances({ user, preset, onOpen, onNew }) {
       </div>
 
       {loading && <Spinner label="Loading grievances…" />}
+      {refreshing && !loading && <p className="muted" role="status" style={{ padding: '4px 4px 0' }}>Updating…</p>}
       {error && <div className="err" role="alert">{error} <button className="btn ghost small" onClick={load}>Retry</button></div>}
       {!loading && !error && visible.length === 0 && (
         <div className="card">
@@ -150,7 +161,7 @@ export default function Grievances({ user, preset, onOpen, onNew }) {
               <thead>
                 <tr>
                   <th>Number</th><th>Subject</th><th>Category</th><th>Package</th>
-                  <th>Level</th><th>Status</th><th>Age</th><th>Resolve by</th><th></th>
+                  <th>Level</th><th>Status</th><th className="num">Age</th><th className="num">Resolve by</th><th>Action</th>
                 </tr>
               </thead>
               <tbody>
@@ -171,7 +182,7 @@ export default function Grievances({ user, preset, onOpen, onNew }) {
             </table>
           </div>
           <p className="muted" style={{ padding: '8px 4px 4px' }}>
-            Showing {visible.length} grievance{visible.length === 1 ? '' : 's'} · ages and deadlines in working days (IST).
+            Showing{' '}{visible.length}{' '}grievance{visible.length === 1 ? '' : 's'}{' '}· ages and deadlines in working days (IST).
           </p>
         </div>
       )}

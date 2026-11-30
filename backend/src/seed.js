@@ -2,6 +2,16 @@
  * Seed data for the Rodic grievance portal (demo/sample data, clearly
  * labelled as such in the UI). Idempotent: truncates and re-seeds.
  *
+ * TIMESTAMPS: every timestamp in the seed is derived from each
+ * grievance's own submitted date (working-day offsets from it), never
+ * from the wall clock at seed time. Audit entries, notifications,
+ * notes and attachments carry the time of the event they describe, so
+ * re-seeding on any date produces the same coherent history — e.g.
+ * GRV-2026-0007 submitted 29/10/2026 has its "created" audit stamped
+ * 29/10/2026, not the date the seed happened to run. (Defect 7 fix:
+ * audit_log / notifications used to omit created_at, so PostgreSQL
+ * stamped every row with now() at seed time.)
+ *
  * Demo logins (password for all: rodic123):
  *  admin@rodic.demo            — Admin (Anita Deshmukh)
  *  rajesh@rodic.demo           — L1 Package Engineer, PKG-1
@@ -42,6 +52,40 @@ function subtractWorkingDays(key, n, holidays) {
     if (isWorkingDay(cur, holidays)) counted++;
   }
   return cur;
+}
+
+/**
+ * One audit entry in a grievance's history (after the initial "created"
+ * entry, which insertGrievance writes at the submitted time).
+ * { actor, action, field, old, new, when } — `when` is a Date derived
+ * from the grievance's submitted date; actor is null for system events
+ * (escalation sweep / breach), matching the live escalation service.
+ */
+function auditEntry(actor, action, field, oldValue, newValue, when) {
+  return { actor, action, field, old: oldValue ?? null, new: newValue ?? null, when };
+}
+/** Shorthand: a status_change audit entry. */
+const statusChange = (actor, from, to, when) =>
+  auditEntry(actor, 'status_change', 'status', from, to, when);
+/**
+ * The two audit rows the live escalation sweep writes for one
+ * escalation (level + resolve_deadline), both at the escalation time.
+ */
+function escalationEntries(fromLevel, toLevel, when, oldDeadline, newDeadline) {
+  return [
+    auditEntry(null, 'escalate', 'level', String(fromLevel), String(toLevel), when),
+    auditEntry(null, 'escalate', 'resolve_deadline',
+      oldDeadline.toISOString(), newDeadline.toISOString(), when),
+  ];
+}
+
+/**
+ * One notification in a grievance's history.
+ * { users: [...ids], kind, title, body, when } — written to both the
+ * in_app and email channels, like the live notify() helper.
+ */
+function notification(users, kind, title, body, when) {
+  return { users, kind, title, body, when };
 }
 
 async function main() {
@@ -124,7 +168,18 @@ async function main() {
     const todayKey = istDateKey(now);
     const at = (key, hour = 10) => istAtHour(key, hour);
 
+    /**
+     * Insert one grievance plus its full history. `g.history` is the
+     * chronological audit trail after creation (status changes,
+     * escalations, notes, breach, reopen); `g.notifications` is the
+     * matching notification outbox. Every timestamp comes from the
+     * grievance's submitted date — nothing here uses the seed-run time.
+     * The row's created_at is the submitted time and updated_at is the
+     * time of its latest history event.
+     */
     const insertGrievance = async (g) => {
+      const history = g.history || [];
+      const lastAt = history.length ? history[history.length - 1].when : g.submitted_at;
       const { rows: [row] } = await client.query(
         `INSERT INTO grievances
            (number, company_id, raised_by_id, package_id, category, subject, description,
@@ -133,8 +188,8 @@ async function main() {
             submitted_at, sla_start_date, ack_deadline, acknowledged_at,
             resolve_deadline, original_resolve_deadline, resolved_at, resolved_reply,
             closed_at, auto_closed, reopened_count, paused_at, pause_start_date,
-            total_paused_working_days, linked_grievance_id)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31)
+            total_paused_working_days, linked_grievance_id, created_at, updated_at)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33)
          RETURNING *`,
         [g.number, g.company_id, g.raised_by_id, g.package_id, g.category, g.subject,
          g.description, g.amount_involved || null, g.related_reference || null,
@@ -144,13 +199,40 @@ async function main() {
          g.resolve_deadline, g.original_resolve_deadline, g.resolved_at || null,
          g.resolved_reply || null, g.closed_at || null, g.auto_closed || false,
          g.reopened_count || 0, g.paused_at || null, g.pause_start_date || null,
-         g.total_paused_working_days || 0, g.linked_grievance_id || null]
+         g.total_paused_working_days || 0, g.linked_grievance_id || null,
+         g.submitted_at, lastAt]
       );
+      // "created" audit, stamped at the submitted time — not seed time.
       await client.query(
-        `INSERT INTO audit_log (grievance_id, actor_id, action, field, old_value, new_value)
-         VALUES ($1, $2, 'create', 'status', NULL, 'Submitted')`,
-        [row.id, g.raised_by_id]
+        `INSERT INTO audit_log (grievance_id, actor_id, action, field, old_value, new_value, created_at)
+         VALUES ($1, $2, 'create', 'status', NULL, 'Submitted', $3)`,
+        [row.id, g.raised_by_id, g.submitted_at]
       );
+      for (const e of history) {
+        await client.query(
+          `INSERT INTO audit_log (grievance_id, actor_id, action, field, old_value, new_value, created_at)
+           VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+          [row.id, e.actor, e.action, e.field, e.old, e.new, e.when]
+        );
+      }
+      for (const n of (g.notifications || [])) {
+        // Defect 3: the live notify() helper notifies admins of every
+        // create / status change / escalation / breach, so seeded
+        // notifications mirror it — the admin is a recipient of every
+        // seeded event (otherwise a fresh seed leaves the admin's
+        // Notifications page at All 0 / Unread 0 despite breached and
+        // escalated grievances).
+        const recipients = [...new Set([...n.users, users['admin@rodic.demo']].filter(Boolean))];
+        for (const userId of recipients) {
+          for (const channel of ['in_app', 'email']) {
+            await client.query(
+              `INSERT INTO notifications (user_id, grievance_id, kind, channel, title, body, created_at)
+               VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+              [userId, row.id, n.kind, channel, n.title, n.body, n.when]
+            );
+          }
+        }
+      }
       return row;
     };
 
@@ -175,9 +257,18 @@ async function main() {
       submitted_at: at(todayKey), sla_start_date: d.slaStart,
       ack_deadline: d.ack, resolve_deadline: d.resolve, original_resolve_deadline: d.resolve,
       ...officerFor('PKG-1'),
+      history: [],
+      notifications: [
+        notification([users['rajesh@rodic.demo']], 'created',
+          'New grievance GRV-2026-0001',
+          'Running bill RB-114 unpaid for 60 days — acknowledge within 2 working days.',
+          at(todayKey)),
+      ],
     }));
 
-    // G2 — Under review (drawing approval delay, Narmada, PKG-2)
+    // G2 — Under review (drawing approval delay, Narmada, PKG-2).
+    // Submitted 3 working days ago; acknowledged + moved under review
+    // the same day (the "Acknowledged by 27/11/2026" the UI shows).
     const sub2 = subtractWorkingDays(todayKey, 3, holidays);
     d = initialDeadlines(at(sub2), holidays);
     const g2 = await insertGrievance(base({
@@ -191,6 +282,21 @@ async function main() {
       ack_deadline: d.ack, acknowledged_at: at(sub2, 12),
       resolve_deadline: d.resolve, original_resolve_deadline: d.resolve,
       ...officerFor('PKG-2'),
+      history: [
+        statusChange(users['meera@rodic.demo'], 'Submitted', 'Acknowledged', at(sub2, 12)),
+        statusChange(users['meera@rodic.demo'], 'Acknowledged', 'Under review', at(sub2, 14)),
+        auditEntry(users['meera@rodic.demo'], 'note_added', 'note', null, null, at(sub2, 15)),
+      ],
+      notifications: [
+        notification([users['meera@rodic.demo']], 'created',
+          'New grievance GRV-2026-0002',
+          'GAD drawing for culvert at 8+200 pending approval — acknowledge within 2 working days.',
+          at(sub2)),
+        notification([users['kavita@narmada.demo'], users['meera@rodic.demo']], 'status_change',
+          'Grievance GRV-2026-0002: Submitted → Acknowledged',
+          'Meera Nair moved GRV-2026-0002 from Submitted to Acknowledged.',
+          at(sub2, 12)),
+      ],
     }));
 
     // G3 — Awaiting contractor, clock paused 2 working days ago
@@ -208,11 +314,38 @@ async function main() {
       resolve_deadline: d.resolve, original_resolve_deadline: d.resolve,
       paused_at: at(pauseStart, 15), pause_start_date: pauseStart,
       ...officerFor('PKG-3'),
+      history: [
+        statusChange(users['arjun@rodic.demo'], 'Submitted', 'Acknowledged', at(sub3, 12)),
+        statusChange(users['arjun@rodic.demo'], 'Acknowledged', 'Under review', at(sub3, 14)),
+        statusChange(users['arjun@rodic.demo'], 'Under review', 'Awaiting contractor', at(pauseStart, 15)),
+        auditEntry(users['arjun@rodic.demo'], 'note_added', 'internal note', null, null, at(pauseStart, 15)),
+      ],
+      notifications: [
+        notification([users['arjun@rodic.demo']], 'created',
+          'New grievance GRV-2026-0003',
+          'Land at 14+600 to 15+100 not handed over — acknowledge within 2 working days.',
+          at(sub3)),
+        notification([users['imran@vindhya.demo'], users['arjun@rodic.demo']], 'status_change',
+          'Grievance GRV-2026-0003: Submitted → Acknowledged',
+          'Arjun Singh moved GRV-2026-0003 from Submitted to Acknowledged.',
+          at(sub3, 12)),
+        notification([users['imran@vindhya.demo'], users['arjun@rodic.demo']], 'status_change',
+          'Grievance GRV-2026-0003: Under review → Awaiting contractor',
+          'Arjun Singh moved GRV-2026-0003 from Under review to Awaiting contractor. Reason: measurement book extract requested.',
+          at(pauseStart, 15)),
+      ],
     }));
 
-    // G4 — Escalated to Level 2 (RFI delay, Shakti, PKG-1)
+    // G4 — Escalated to Level 2 (RFI delay, Shakti, PKG-1).
+    // Submitted 10 working days ago; the L1 resolve deadline passed and
+    // the sweep escalated it 2 working days ago at 18:00 (the
+    // escalations row already carried that time — the audit trail and
+    // notification now match it).
     const sub4 = subtractWorkingDays(todayKey, 10, holidays);
+    const esc4Key = subtractWorkingDays(todayKey, 2, holidays);
+    const esc4At = at(esc4Key, 18);
     d = initialDeadlines(at(sub4), holidays);
+    const res4 = computeDeadline(todayKey, 5, holidays);
     const g4 = await insertGrievance(base({
       number: 'GRV-2026-0004', company_id: companyIds['Shakti Constructions Pvt Ltd'],
       raised_by_id: users['rohan@shakti.demo'], package_id: pkgIds['PKG-1'],
@@ -222,14 +355,29 @@ async function main() {
       status: 'Under review', level: 2, current_officer_id: users['vikram@rodic.demo'],
       submitted_at: at(sub4), sla_start_date: d.slaStart,
       ack_deadline: null, acknowledged_at: at(sub4, 11),
-      resolve_deadline: computeDeadline(todayKey, 5, holidays),
+      resolve_deadline: res4,
       original_resolve_deadline: d.resolve,
       ...officerFor('PKG-1'),
+      history: [
+        statusChange(users['rajesh@rodic.demo'], 'Submitted', 'Acknowledged', at(sub4, 11)),
+        statusChange(users['rajesh@rodic.demo'], 'Acknowledged', 'Under review', at(sub4, 14)),
+        ...escalationEntries(1, 2, esc4At, d.resolve, res4),
+      ],
+      notifications: [
+        notification([users['rajesh@rodic.demo']], 'created',
+          'New grievance GRV-2026-0004',
+          'RFI PKG-1/GSB/0042 not inspected for 6 days — acknowledge within 2 working days.',
+          at(sub4)),
+        notification([users['rohan@shakti.demo'], users['vikram@rodic.demo'], users['rajesh@rodic.demo']], 'escalated',
+          'Grievance GRV-2026-0004 escalated to Level 2',
+          `The deadline passed without action, so the grievance moved from Level 1 to Level 2. New deadline: ${res4.toISOString()}.`,
+          esc4At),
+      ],
     }));
     await client.query(
       `INSERT INTO escalations (grievance_id, from_level, to_level, reason, created_at)
        VALUES ($1, 1, 2, 'Deadline passed without action', $2)`,
-      [g4.id, at(subtractWorkingDays(todayKey, 2, holidays), 18)]
+      [g4.id, esc4At]
     );
 
     // G5 — Resolved 2 working days ago (utility shifting, Narmada, PKG-2)
@@ -247,11 +395,30 @@ async function main() {
       resolve_deadline: d.resolve, original_resolve_deadline: d.resolve,
       resolved_at: at(res5, 16), resolved_reply: 'Utility contacted; shifting scheduled within 7 days. Work front will be released by 10 Dec 2026.',
       ...officerFor('PKG-2'),
+      history: [
+        statusChange(users['meera@rodic.demo'], 'Submitted', 'Acknowledged', at(sub5, 12)),
+        statusChange(users['meera@rodic.demo'], 'Acknowledged', 'Under review', at(sub5, 14)),
+        statusChange(users['meera@rodic.demo'], 'Under review', 'Resolved', at(res5, 16)),
+        auditEntry(users['meera@rodic.demo'], 'note_added', 'note', null, null, at(res5, 16)),
+      ],
+      notifications: [
+        notification([users['meera@rodic.demo']], 'created',
+          'New grievance GRV-2026-0005',
+          'HT line shifting at 5+400 delayed — acknowledge within 2 working days.',
+          at(sub5)),
+        notification([users['kavita@narmada.demo'], users['meera@rodic.demo']], 'status_change',
+          'Grievance GRV-2026-0005: Under review → Resolved',
+          'Meera Nair moved GRV-2026-0005 from Under review to Resolved. Reply: Utility contacted; shifting scheduled within 7 days. Work front will be released by 10 Dec 2026.',
+          at(res5, 16)),
+      ],
     }));
 
-    // G6 — Closed (extension of time, Vindhya, PKG-3)
+    // G6 — Closed (extension of time, Vindhya, PKG-3).
+    // Submitted 20 working days ago, resolved 12 ago, contractor
+    // accepted and closed it 11 working days ago.
     const sub6 = subtractWorkingDays(todayKey, 20, holidays);
     const res6 = subtractWorkingDays(todayKey, 12, holidays);
+    const closed6At = at(subtractWorkingDays(todayKey, 11, holidays), 10);
     d = initialDeadlines(at(sub6), holidays);
     await insertGrievance(base({
       number: 'GRV-2026-0006', company_id: companyIds['Vindhya Roadways LLP'],
@@ -263,12 +430,43 @@ async function main() {
       ack_deadline: d.ack, acknowledged_at: at(sub6, 12),
       resolve_deadline: d.resolve, original_resolve_deadline: d.resolve,
       resolved_at: at(res6, 16), resolved_reply: 'EOT of 14 days granted.',
-      closed_at: at(subtractWorkingDays(todayKey, 11, holidays), 10),
+      closed_at: closed6At,
       ...officerFor('PKG-3'),
+      history: [
+        statusChange(users['arjun@rodic.demo'], 'Submitted', 'Acknowledged', at(sub6, 12)),
+        statusChange(users['arjun@rodic.demo'], 'Acknowledged', 'Under review', at(sub6, 14)),
+        statusChange(users['arjun@rodic.demo'], 'Under review', 'Resolved', at(res6, 16)),
+        statusChange(users['imran@vindhya.demo'], 'Resolved', 'Closed', closed6At),
+      ],
+      notifications: [
+        notification([users['arjun@rodic.demo']], 'created',
+          'New grievance GRV-2026-0006',
+          'EOT request for monsoon disruption in July — acknowledge within 2 working days.',
+          at(sub6)),
+        notification([users['imran@vindhya.demo'], users['arjun@rodic.demo']], 'status_change',
+          'Grievance GRV-2026-0006: Under review → Resolved',
+          'Arjun Singh moved GRV-2026-0006 from Under review to Resolved. Reply: EOT of 14 days granted.',
+          at(res6, 16)),
+        notification([users['arjun@rodic.demo'], users['imran@vindhya.demo']], 'status_change',
+          'Grievance GRV-2026-0006: Resolved → Closed',
+          'Imran Vindhya moved GRV-2026-0006 from Resolved to Closed.',
+          closed6At),
+      ],
     }));
 
-    // G7 — Breached at Level 3 (payment delay, Shakti, PKG-1)
+    // G7 — Breached at Level 3 (payment delay, Shakti, PKG-1).
+    // Submitted 25 working days ago (29/10/2026 when seeded 30/11/2026);
+    // escalated L1→L2 8 working days ago and L2→L3 3 working days ago,
+    // both at 18:00; the L3 deadline passed 2 working days ago and the
+    // sweep marked it breached the next working morning at 09:00.
     const sub7 = subtractWorkingDays(todayKey, 25, holidays);
+    const esc7aKey = subtractWorkingDays(todayKey, 8, holidays);
+    const esc7bKey = subtractWorkingDays(todayKey, 3, holidays);
+    const esc7aAt = at(esc7aKey, 18);
+    const esc7bAt = at(esc7bKey, 18);
+    const esc7aDl = computeDeadline(esc7aKey, 5, holidays);
+    const esc7bDl = computeDeadline(esc7bKey, 5, holidays);
+    const breach7At = at(addWorkingDays(subtractWorkingDays(todayKey, 2, holidays), 1, holidays), 9);
     d = initialDeadlines(at(sub7), holidays);
     const g7 = await insertGrievance(base({
       number: 'GRV-2026-0007', company_id: companyIds['Shakti Constructions Pvt Ltd'],
@@ -283,17 +481,47 @@ async function main() {
       resolve_deadline: at(subtractWorkingDays(todayKey, 2, holidays), 18),
       original_resolve_deadline: d.resolve,
       ...officerFor('PKG-1'),
+      history: [
+        statusChange(users['rajesh@rodic.demo'], 'Submitted', 'Acknowledged', at(sub7, 11)),
+        statusChange(users['rajesh@rodic.demo'], 'Acknowledged', 'Under review', at(sub7, 14)),
+        ...escalationEntries(1, 2, esc7aAt, d.resolve, esc7aDl),
+        ...escalationEntries(2, 3, esc7bAt, esc7aDl, esc7bDl),
+        auditEntry(null, 'breach', 'breached', 'false', 'true', breach7At),
+      ],
+      notifications: [
+        notification([users['rajesh@rodic.demo']], 'created',
+          'New grievance GRV-2026-0007',
+          'Final bill FB-09 unpaid for 90 days — acknowledge within 2 working days.',
+          at(sub7)),
+        notification([users['rohan@shakti.demo'], users['vikram@rodic.demo'], users['rajesh@rodic.demo']], 'escalated',
+          'Grievance GRV-2026-0007 escalated to Level 2',
+          `The deadline passed without action, so the grievance moved from Level 1 to Level 2. New deadline: ${esc7aDl.toISOString()}.`,
+          esc7aAt),
+        notification([users['rohan@shakti.demo'], users['devendra@rodic.demo'], users['vikram@rodic.demo']], 'escalated',
+          'Grievance GRV-2026-0007 escalated to Level 3',
+          `The deadline passed without action, so the grievance moved from Level 2 to Level 3. New deadline: ${esc7bDl.toISOString()}.`,
+          esc7bAt),
+        notification([users['rohan@shakti.demo'], users['devendra@rodic.demo']], 'breached',
+          'Grievance GRV-2026-0007 breached',
+          'The Level 3 deadline passed without resolution. The grievance is marked Breached.',
+          breach7At),
+      ],
     }));
     await client.query(
       `INSERT INTO escalations (grievance_id, from_level, to_level, reason, created_at)
        VALUES ($1, 1, 2, 'Deadline passed without action', $2),
               ($1, 2, 3, 'Deadline passed without action', $3)`,
-      [g7.id, at(subtractWorkingDays(todayKey, 8, holidays), 18),
-       at(subtractWorkingDays(todayKey, 3, holidays), 18)]
+      [g7.id, esc7aAt, esc7bAt]
     );
 
-    // G8 — Reopened (drawing approval, Shakti, PKG-1)
+    // G8 — Reopened (drawing approval, Shakti, PKG-1).
+    // Submitted 9 working days ago; resolved 3 working days ago, then
+    // the contractor disputed it and reopened it 2 working days ago —
+    // the live route writes both a 'reopen' audit row and the
+    // status_change row, and both are seeded here.
     const sub8 = subtractWorkingDays(todayKey, 9, holidays);
+    const res8At = at(subtractWorkingDays(todayKey, 3, holidays), 16);
+    const reopen8At = at(subtractWorkingDays(todayKey, 2, holidays), 11);
     d = initialDeadlines(at(sub8), holidays);
     await insertGrievance(base({
       number: 'GRV-2026-0008', company_id: companyIds['Shakti Constructions Pvt Ltd'],
@@ -306,20 +534,44 @@ async function main() {
       resolve_deadline: computeDeadline(todayKey, 7, holidays),
       original_resolve_deadline: d.resolve,
       ...officerFor('PKG-1'),
+      history: [
+        statusChange(users['rajesh@rodic.demo'], 'Submitted', 'Acknowledged', at(sub8, 12)),
+        statusChange(users['rajesh@rodic.demo'], 'Acknowledged', 'Under review', at(sub8, 14)),
+        statusChange(users['rajesh@rodic.demo'], 'Under review', 'Resolved', res8At),
+        auditEntry(users['rohan@shakti.demo'], 'reopen', 'status', 'Resolved', 'Under review', reopen8At),
+        statusChange(users['rohan@shakti.demo'], 'Resolved', 'Under review', reopen8At),
+      ],
+      notifications: [
+        notification([users['rajesh@rodic.demo']], 'created',
+          'New grievance GRV-2026-0008',
+          'Drainage drawing approval disputed — acknowledge within 2 working days.',
+          at(sub8)),
+        notification([users['rohan@shakti.demo'], users['rajesh@rodic.demo']], 'status_change',
+          'Grievance GRV-2026-0008: Under review → Resolved',
+          'Rajesh Kumar moved GRV-2026-0008 from Under review to Resolved.',
+          res8At),
+        notification([users['rajesh@rodic.demo'], users['rohan@shakti.demo']], 'status_change',
+          'Grievance GRV-2026-0008: Resolved → Under review',
+          'Rohan Shakti moved GRV-2026-0008 from Resolved to Under review.',
+          reopen8At),
+      ],
     }));
 
-    // ---- notes (one internal — must never reach a contractor)
+    // ---- notes (one internal — must never reach a contractor).
+    // Stamped at the time each note was written, not at seed time.
     await client.query(
-      `INSERT INTO notes (grievance_id, author_id, body, is_internal) VALUES
-       ($1, $2, 'Asked the contractor for the measurement book extract. Waiting for their reply.', false),
-       ($3, $4, 'INTERNAL: check with accounts whether RB-114 was actually certified before replying. Do NOT share this with the contractor.', true),
-       ($5, $6, 'Utility has confirmed the shutdown window. Reply sent to contractor.', false)`,
+      `INSERT INTO notes (grievance_id, author_id, body, is_internal, created_at) VALUES
+       ($1, $2, 'Asked the contractor for the measurement book extract. Waiting for their reply.', false, $7),
+       ($3, $4, 'INTERNAL: check with accounts whether RB-114 was actually certified before replying. Do NOT share this with the contractor.', true, $8),
+       ($5, $6, 'Utility has confirmed the shutdown window. Reply sent to contractor.', false, $9)`,
       [g2.id, users['meera@rodic.demo'],
        g3.id, users['arjun@rodic.demo'],
-       g5.id, users['meera@rodic.demo']]
+       g5.id, users['meera@rodic.demo'],
+       at(sub2, 15), at(pauseStart, 15), at(res5, 16)]
     );
 
-    // ---- sample attachment (public) + one internal attachment row
+    // ---- sample attachment (public) + one internal attachment row.
+    // Stamped at upload time (G1 submission / G3 pause), not seed time.
     const upDir = path.join(__dirname, '..', 'uploads');
     fs.mkdirSync(upDir, { recursive: true });
     fs.writeFileSync(path.join(upDir, 'sample-bill-rb114.txt'),
@@ -327,20 +579,17 @@ async function main() {
     fs.writeFileSync(path.join(upDir, 'sample-internal-note.txt'),
       'SAMPLE FILE — internal accounts note (demo data, internal only).\n');
     await client.query(
-      `INSERT INTO attachments (grievance_id, uploader_id, filename, stored_name, mime_type, size_bytes, is_internal) VALUES
-       ($1, $2, 'bill-RB-114-extract.txt', 'sample-bill-rb114.txt', 'text/plain', 58, false),
-       ($3, $4, 'accounts-note.txt', 'sample-internal-note.txt', 'text/plain', 63, true)`,
-      [g1.id, users['rohan@shakti.demo'], g3.id, users['arjun@rodic.demo']]
+      `INSERT INTO attachments (grievance_id, uploader_id, filename, stored_name, mime_type, size_bytes, is_internal, created_at) VALUES
+       ($1, $2, 'bill-RB-114-extract.txt', 'sample-bill-rb114.txt', 'text/plain', 58, false, $5),
+       ($3, $4, 'accounts-note.txt', 'sample-internal-note.txt', 'text/plain', 63, true, $6)`,
+      [g1.id, users['rohan@shakti.demo'], g3.id, users['arjun@rodic.demo'],
+       at(todayKey), at(pauseStart, 15)]
     );
 
-    // ---- a couple of notifications
-    await client.query(
-      `INSERT INTO notifications (user_id, grievance_id, kind, channel, title, body) VALUES
-       ($1, $2, 'created', 'in_app', 'New grievance GRV-2026-0001', 'Running bill RB-114 unpaid for 60 days — acknowledge within 2 working days.'),
-       ($1, $2, 'created', 'email', 'New grievance GRV-2026-0001', 'Running bill RB-114 unpaid for 60 days — acknowledge within 2 working days.'),
-       ($3, $4, 'escalated', 'in_app', 'Grievance GRV-2026-0004 escalated to Level 2', 'The deadline passed without action.')`,
-      [users['rajesh@rodic.demo'], g1.id, users['vikram@rodic.demo'], g4.id]
-    );
+    // ---- notifications are seeded per grievance above (insertGrievance),
+    // at the time of each event — created, status change, escalation,
+    // breach — in both the in_app and email channels, like the live
+    // notify() helper. Nothing in this seed uses the seed-run time.
 
     await client.query('COMMIT');
     console.log('[seed] seeded: 3 companies, 10 users, 3 packages, 8 holidays, 21 routing rules, 8 grievances');

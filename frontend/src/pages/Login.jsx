@@ -1,5 +1,25 @@
 import { useEffect, useState } from 'react';
-import { api, setToken } from '../api.js';
+import { api, setToken, roleLabel } from '../api.js';
+
+/**
+ * Demo accounts, verified against backend/src/seed.js (the source of truth).
+ * Two names in the task brief were WRONG and are corrected here:
+ *  - "Devendra Singh" is actually Devendra Prasad (seed.js).
+ *  - "Rohan Mehta" is actually Rohan Shakti (seed.js), Shakti Constructions Pvt Ltd.
+ * Shown as a fallback because GET /api/auth/demo-users returns 404 in
+ * production (backend/src/routes/auth.js disables it when NODE_ENV is
+ * 'production') — that is why the live login page said "Demo accounts
+ * below" with no list below it. The API list is still preferred when it
+ * answers (local dev); the fallback only fills the gap.
+ */
+const FALLBACK_DEMO_ACCOUNTS = [
+  { id: 'fallback-admin', name: 'Anita Deshmukh', email: 'admin@rodic.demo', role: 'admin', company: 'Rodic' },
+  { id: 'fallback-l1', name: 'Rajesh Kumar', email: 'rajesh@rodic.demo', role: 'officer_l1', company: 'Rodic' },
+  { id: 'fallback-l2', name: 'Vikram Malhotra', email: 'vikram@rodic.demo', role: 'officer_l2', company: 'Rodic' },
+  { id: 'fallback-l3', name: 'Devendra Prasad', email: 'devendra@rodic.demo', role: 'officer_l3', company: 'Rodic' },
+  { id: 'fallback-contractor', name: 'Rohan Shakti', email: 'rohan@shakti.demo', role: 'contractor', company: 'Shakti Constructions Pvt Ltd' },
+];
+const FALLBACK_DEMO_PASSWORD = 'rodic123';
 
 export default function Login({ onLogin }) {
   const [email, setEmail] = useState('');
@@ -11,7 +31,7 @@ export default function Login({ onLogin }) {
   useEffect(() => {
     api('/api/auth/demo-users')
       .then(setDemo)
-      .catch(() => setDemo(null)); // disabled in production — manual sign-in still works
+      .catch(() => setDemo(null)); // disabled in production — fallback list below still works
   }, []);
 
   const submit = async (e) => {
@@ -34,15 +54,20 @@ export default function Login({ onLogin }) {
 
   const pickDemo = (u) => {
     setEmail(u.email);
-    setPassword(demo?.password || 'rodic123');
+    setPassword(demo?.password || FALLBACK_DEMO_PASSWORD);
   };
 
-  const grouped = demo
-    ? ['admin', 'officer', 'contractor'].map((role) => ({
-        role,
-        users: demo.users.filter((u) => u.role === role),
-      })).filter((g) => g.users.length)
-    : [];
+  // Defect 15: the old grouping filtered role === 'officer', but real roles
+  // are officer_l1 / officer_l2 / officer_l3, so officers never matched and
+  // no officer button ever rendered even when the API answered. Group by
+  // role family instead. `demoUsers` falls back to the verified seed list
+  // when the demo-users endpoint is unavailable (production).
+  const demoUsers = demo?.users?.length ? demo.users : FALLBACK_DEMO_ACCOUNTS;
+  const grouped = ['admin', 'officer', 'contractor'].map((family) => ({
+    family,
+    label: family === 'admin' ? 'Admin' : family === 'officer' ? 'Officers' : 'Contractors',
+    users: demoUsers.filter((u) => (family === 'officer' ? u.role.startsWith('officer') : u.role === family)),
+  })).filter((g) => g.users.length);
 
   return (
     <div className="login">
@@ -56,12 +81,21 @@ export default function Login({ onLogin }) {
 
         {error && <div className="err" role="alert">{error}</div>}
 
-        <form onSubmit={submit}>
+        {/* Defect 9: the inputs had no `name` attributes and the email field
+            used autoComplete="username", so browsers keyed saved logins
+            unpredictably and could autofill a different stored email into
+            the demo fields ("Invalid email or password"). With name +
+            autoComplete="email" / "current-password" on a real login form,
+            the browser matches the saved credential for this form's fields.
+            Note: no markup can force a browser to pick one saved login over
+            another for the same origin — the quick-fill buttons below are
+            the one-tap override when autofill still guesses wrong. */}
+        <form onSubmit={submit} method="post" autoComplete="on">
           <label htmlFor="email">Email</label>
-          <input id="email" type="email" autoComplete="username" value={email}
+          <input id="email" name="email" type="email" autoComplete="email" value={email}
             onChange={(e) => setEmail(e.target.value)} placeholder="you@company.com" required />
           <label htmlFor="password">Password</label>
-          <input id="password" type="password" autoComplete="current-password" value={password}
+          <input id="password" name="password" type="password" autoComplete="current-password" value={password}
             onChange={(e) => setPassword(e.target.value)} placeholder="••••••••" required />
           <div className="btn-row">
             <button className="btn" type="submit" disabled={busy}>
@@ -70,15 +104,19 @@ export default function Login({ onLogin }) {
           </div>
         </form>
 
-        {demo && grouped.length > 0 && (
+        {grouped.length > 0 && (
           <>
             <h3 style={{ margin: '22px 0 6px', fontSize: 14 }}>Demo accounts — click to fill in</h3>
+            <p className="muted" style={{ margin: '0 0 4px' }}>
+              Password for every demo account is <code>rodic123</code>.
+              {!demo && ' (Live list unavailable — showing the standard demo accounts.)'}
+            </p>
             {grouped.map((g) => (
-              <div key={g.role}>
-                <p className="muted" style={{ margin: '10px 0 2px', textTransform: 'capitalize' }}>{g.role}s</p>
+              <div key={g.family}>
+                <p className="muted" style={{ margin: '10px 0 2px' }}>{g.label}</p>
                 {g.users.map((u) => (
                   <button key={u.id} type="button" className="demo-user" onClick={() => pickDemo(u)}>
-                    <span><b>{u.name}</b> · {u.email}</span>
+                    <span><b>{u.name}</b>{' '}·{' '}{roleLabel(u.role)}{' '}·{' '}{u.email}</span>
                     <span className="muted">{u.company || 'Rodic'}</span>
                   </button>
                 ))}

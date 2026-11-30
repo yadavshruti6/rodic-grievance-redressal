@@ -6,6 +6,32 @@ const API_URL = import.meta.env.VITE_API_URL || '';
 
 let token = localStorage.getItem('rodic_token') || null;
 
+/** Last `Date` response header seen from the API — the server's own clock
+ * (defect 17: the only server-time source the current API exposes). */
+let lastServerTime = null;
+export function getLastServerTime() { return lastServerTime; }
+
+/**
+ * Tiny in-memory GET cache (defect 8). Lists/detail used to refetch from the
+ * (slow, free-tier) backend on EVERY navigation, so each view showed a full
+ * "Loading…" skeleton for ~8–12 s. Cached GETs are reused within `ttlMs`;
+ * mutations invalidate the affected keys instead of refetching everything.
+ */
+const getCache = new Map(); // path -> { at, data }
+export function cachedApi(path, ttlMs = 30000) {
+  const hit = getCache.get(path);
+  if (hit && Date.now() - hit.at < ttlMs) return Promise.resolve(hit.data);
+  return api(path).then((data) => {
+    getCache.set(path, { at: Date.now(), data });
+    return data;
+  });
+}
+export function invalidateCache(prefix) {
+  for (const key of [...getCache.keys()]) {
+    if (!prefix || key.startsWith(prefix)) getCache.delete(key);
+  }
+}
+
 export function setToken(t) {
   token = t;
   if (t) localStorage.setItem('rodic_token', t);
@@ -31,6 +57,12 @@ export async function api(path, { method = 'GET', body, form } = {}) {
     throw new Error('Could not reach the server. Check that the API is running and VITE_API_URL is correct.');
   }
   const text = await res.text();
+  // Capture the server's clock from the response Date header (defect 17).
+  const dateHeader = res.headers.get('Date');
+  if (dateHeader) {
+    const d = new Date(dateHeader);
+    if (!Number.isNaN(d.getTime())) lastServerTime = d;
+  }
   let data;
   try { data = JSON.parse(text); } catch { data = text; }
   if (!res.ok) {

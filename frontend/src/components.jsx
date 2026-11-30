@@ -41,7 +41,15 @@ export function BarList({ items }) {
           <div className="bar-track">
             <div
               className={`bar-fill ${i.tone || ''}`}
-              style={{ width: `${Math.round((100 * i.value) / max)}%` }}
+              // Defect 12: a 0% green bar used to render as width 0 — an empty
+              // grey track — while the legend said "green means a clean
+              // record". A clean record now always shows a short green
+              // segment, so the legend and the rendering agree.
+              style={{
+                width: `${Math.round((100 * i.value) / max)}%`,
+                minWidth: i.value === 0 && i.tone === 'green' ? 10 : 0,
+              }}
+              title={i.value === 0 && i.tone === 'green' ? '0% — clean record, no breaches' : undefined}
             />
           </div>
           <span className="bar-val">{i.value}</span>
@@ -62,7 +70,14 @@ export function BucketChart({ buckets }) {
           <span className="count">{b.value}</span>
           <div
             className={`bar${b.hot ? ' hot' : ''}`}
-            style={{ height: `${Math.max(4, Math.round((130 * b.value) / max))}px` }}
+            // Defect 11: the old 130px scale overflowed the fixed 150px
+            // `.buckets` container (130px bar + count + label ≈ 172px), so
+            // the default flex-shrink compressed the tallest bar(s) toward
+            // the others and 3 / 2 / 1 looked near-identical. Scale to
+            // 96px so count + bar + label fit, and never shrink the bar:
+            // max count = full height, the rest exactly proportional.
+            style={{ height: `${b.value === 0 ? 2 : Math.max(8, Math.round((96 * b.value) / max))}px` }}
+            title={`${b.label}: ${b.value} grievance${b.value === 1 ? '' : 's'}`}
           />
           <span className="lbl">{b.label}</span>
         </div>
