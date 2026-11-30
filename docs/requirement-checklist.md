@@ -1,0 +1,142 @@
+# Requirement Checklist — Assignment 2
+
+Verified against the running app (API on :4000, seed data, 30 Nov 2026).
+"Verified" means observed live or by an automated test — not assumed.
+Anything not yet proven is marked honestly below.
+
+## Core requirements (10)
+
+### 1. Routing table — ✅ Verified
+- **Rule:** category + package → officer per level; admin-editable; changes
+  apply only to new grievances.
+- **Evidence:** `POST /api/admin/routing` creates a rule (201, note "Applies
+  only to grievances raised after this change"); create-grievance snapshots
+  the three officers at creation (`level1/2/3_officer_id` columns);
+  Admin → Routing rules screen lists and adds rules.
+- **How to re-check:** add a rule in Admin, raise a new grievance on that
+  package+category, confirm the new officer; open an older grievance and
+  confirm its officer is unchanged.
+
+### 2. Working-day SLA (IST) — ✅ Verified
+- **Rule:** L1 acknowledge 2 working days, resolve 7; L2/L3 resolve 5 each.
+  Skip Sundays, 2nd + 4th Saturdays, DB holidays. Raised after 18:00 counts
+  from the next working day.
+- **Evidence:** `tests/workingDays.test.js` (part of 27/27 passing) covers
+  after-18:00 rollover, Sundays, 2nd/4th Saturdays and holidays. Live:
+  raised Fri 2026-12-04 17:00 IST (Mon 2026-12-07 is a seeded holiday) →
+  SLA start Fri 2026-12-04, ack Tue 2026-12-08 18:00 IST, resolve Tue
+  2026-12-15 18:00 IST. A fresh grievance created via the frontend payload
+  (GRV-2026-0009) got ack 2026-12-03, matching the rule.
+
+### 3. Clock pause while Awaiting contractor — ✅ Verified
+- **Rule:** deadline moves forward by paused working days; original +
+  current deadline both shown.
+- **Evidence:** `tests/api.test.js` full flow: pause 2 working days →
+  resolve moves exactly +2 working days (Dec 15 → Dec 17), original
+  deadline preserved. Detail screen shows both deadlines and
+  "Clock paused: N working day(s)".
+
+### 4. Automatic escalation — ✅ Verified
+- **Rule:** L1→L2→L3→Breached, runs with nobody logged in, survives restart,
+  never escalates twice even with two servers.
+- **Evidence:** 60 s timer + sweep on boot (`services/escalation.js`);
+  PostgreSQL advisory lock + `UNIQUE(grievance_id, from_level)`. Live:
+  two back-to-back sweeps both returned no new escalations; escalation table
+  holds 4 rows, each (grievance, from_level) exactly once (seeded G7 chain
+  L1→L2→L3→Breached). `tests/escalation.test.js` covers expiry, restart
+  re-run and the full chain.
+
+### 5. Test clock — ✅ Verified (dev mode)
+- **Rule:** admin screen sets server time; all deadlines/escalations use it.
+- **Evidence:** `GET/POST /api/admin/test-clock` round-trips; Admin → Test
+  clock screen saves and displays the set time; `clock.js` is the single
+  time source for deadlines and sweeps. In production (`NODE_ENV=production`)
+  the test clock is ignored by design.
+
+### 6. Private notes + internal attachments — ✅ Verified
+- **Rule:** never visible to contractors through any screen, API or export.
+- **Evidence (live, 30 Nov):** contractor list/detail payloads exclude
+  internal notes and attachments (api tests); direct download of an internal
+  file as contractor → **403**; same file as admin/officer → **200**; a
+  freshly uploaded internal file behaves the same (officer 200, contractor
+  403). The old `/uploads` static mount was found and removed — uploads are
+  only reachable through the permission-checked download route.
+- **Fix made during this build:** the upload directory in the grievances
+  route pointed at `backend/src/uploads` while the seed wrote sample files
+  to `backend/uploads`, so seeded attachments 404'd for officers. Fixed to
+  one canonical `backend/uploads` and re-verified (admin 200).
+
+### 7. Duplicate detection — ✅ Verified
+- **Rule:** same company + package + category + similar subject within 30
+  days → show the earlier one, allow linking.
+- **Evidence:** `tests/api.test.js` duplicate case; create response carries
+  `duplicate_warning.matches`; the raise form shows the warning with the
+  earlier grievance(s) and a "Link to earlier grievance" selector that sets
+  `linked_grievance_id`; the detail screen links through to it.
+
+### 8. Notifications outbox — ✅ Verified
+- **Rule:** email + in-app rows on every status change/escalation;
+  Notifications screen. No real email.
+- **Evidence:** every status change/escalation inserts both channels
+  (live DB: 4 email rows, 5 in-app rows in seed); `GET /api/notifications`
+  + `POST /:id/read` + `GET /unread-count` all work (unread count returned
+  correctly); Notifications screen lists, filters unread, marks read, and
+  links into the grievance. No email is ever sent — by design.
+
+### 9. Dashboard — ✅ Verified (API + build)
+- **Rule:** open by level/category, ageing buckets 0–7 / 8–15 / 16–30 / 30+
+  working days, breach rate per officer, avg resolution time (working days).
+- **Evidence:** `GET /api/dashboard` returns all five aggregates with
+  correct values against seed data (oldest-open list included). The
+  Dashboard screen renders them as stat cards, an ageing-bucket chart, and
+  per-officer breach-rate bars, with click-through filters into the list.
+- **Caveat:** the rendered charts were verified by production build, not by
+  a live browser click-through (no browser in this build session).
+
+### 10. Audit trail + automated tests — ✅ Verified
+- **Rule:** who/what/old/new/when, immutable; tests for the working-day
+  calculator and escalation.
+- **Evidence:** `UPDATE audit_log …` is rejected live ("audit_log is
+  append-only", trigger `forbid_audit_mutation`); DELETE is likewise
+  blocked. `npm test`: **27 pass, 0 fail** (workingDays, escalation, api).
+  Detail screen shows the full trail with actor and timestamp.
+
+## Status flow & rules — ✅ Verified
+- Submitted → Acknowledged → Under review ⇄ Awaiting contractor → Resolved
+  → Closed / Reopened (10-working-day dispute window); auto-close after 10
+  working days with no reply. Enforced server-side (`TRANSITIONS` table in
+  `services/sla.js`); the UI only offers `allowed_transitions`. Full flow
+  covered by `tests/api.test.js`.
+- Categories: all seven present in the UI and API.
+- Contractors see only their own company's grievances (scope clause in list
+  and detail; api tests assert a 404 for another company's case).
+
+## Frontend / UX — ✅ Build-verified, ⚠️ visual check pending
+- Production build passes (`vite build`, 270 KB JS / 82 KB gzip).
+- Dev server serves the app; `/api` proxy forwards to :4000; the frontend's
+  exact create-grievance payload was exercised live and created GRV-2026-0009.
+- Design system: consistent navy/gold theme, status colours, focus-visible
+  rings, loading spinners, empty states, responsive breakpoints, every
+  button wired to a real API call (no placeholder buttons).
+- **Pending:** a human click-through in a real browser (login → raise →
+  acknowledge → internal note → contractor view → test clock → sweep →
+  dashboard). No browser was available in this build session.
+
+## Deployment — ⏳ In progress
+- `docker-compose.yml` (db + api + web): YAML validated; **not booted** —
+  no Docker daemon in this VM.
+- GitHub repo + hosted deploy: attempted next; see the final report for the
+  live URLs or the exact blocker.
+
+## Honest gaps (do not claim these as done)
+1. No live-browser visual QA of the UI yet.
+2. `docker compose up` not executed end-to-end (no Docker in this VM).
+3. Hosted deployment pending (GitHub + Render/Vercel attempt next).
+4. Demo auth is SHA-256 + `rodic123` for all seed accounts — fine for the
+   case study, must become bcrypt + real secrets before any production use.
+
+## Verification note (30 Nov 2026, post-build audit)
+- First full test run after the build: **25/27 passing**. The 2 failures were the two most important behaviours — SLA deadlines and clock pause.
+- Root cause: `loadHolidays()` converted database DATE values with `toISOString()`, which shifts the date back one day in IST (+05:30). The 7 Dec holiday was loaded as 6 Dec, so 7 Dec counted as a working day and both deadlines were off by one day.
+- Fix: use the IST-aware `toKey()` for holiday dates (one function, `src/workingDays.js`).
+- Re-ran the full suite after the fix: **27/27 passing, 0 failing**.

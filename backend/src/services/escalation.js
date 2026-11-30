@@ -1,0 +1,179 @@
+/**
+ * Automatic escalation sweep.
+ *
+ * Runs on a timer (every 60s) and on server start. It must:
+ *  - escalate without anyone opening the app (timer-driven),
+ *  - survive a server restart (all state is in the DB; the sweep re-runs
+ *    on boot and picks up overdue items),
+ *  - never escalate twice, even with two server copies running:
+ *      1. pg_try_advisory_xact_lock() lets only one sweeper run at a time;
+ *      2. the escalations table has UNIQUE(grievance_id, from_level), so
+ *         a concurrent insert is a no-op (ON CONFLICT DO NOTHING).
+ *
+ * Also auto-closes grievances resolved 10+ working days ago with no
+ * contractor reply.
+ */
+
+import { getNow } from '../clock.js';
+import { pool, withTx } from '../db.js';
+import {
+  AUTO_CLOSE_DAYS,
+  ageWorkingDays,
+  resolveDaysForLevel,
+} from './sla.js';
+import {
+  addWorkingDays,
+  computeDeadline,
+  istAtHour,
+  istDateKey,
+  loadHolidays,
+  workingDaysBetween,
+} from '../workingDays.js';
+
+const SWEEP_LOCK_KEY = 20261130; // arbitrary advisory-lock key for this app
+
+async function notify(client, userIds, grievanceId, kind, title, body) {
+  for (const userId of [...new Set(userIds.filter(Boolean))]) {
+    for (const channel of ['in_app', 'email']) {
+      await client.query(
+        `INSERT INTO notifications (user_id, grievance_id, kind, channel, title, body)
+         VALUES ($1, $2, $3, $4, $5, $6)`,
+        [userId, grievanceId, kind, channel, title, body]
+      );
+    }
+  }
+}
+
+async function audit(client, grievanceId, actorId, action, field, oldValue, newValue) {
+  await client.query(
+    `INSERT INTO audit_log (grievance_id, actor_id, action, field, old_value, new_value)
+     VALUES ($1, $2, $3, $4, $5, $6)`,
+    [grievanceId, actorId, action, field, oldValue, newValue]
+  );
+}
+
+function officerForLevel(g, level) {
+  if (level === 1) return g.level1_officer_id;
+  if (level === 2) return g.level2_officer_id;
+  return g.level3_officer_id;
+}
+
+/**
+ * One sweep pass. Returns { escalated, breached, autoClosed, skipped }.
+ * `nowOverride` is used by tests to inject a fixed time.
+ */
+export async function runEscalationSweep(nowOverride) {
+  const result = { escalated: [], breached: [], autoClosed: [], skipped: 0 };
+
+  await withTx(async (client) => {
+    // Only one sweeper at a time (per database).
+    const { rows: lockRows } = await client.query(
+      'SELECT pg_try_advisory_xact_lock($1) AS locked',
+      [SWEEP_LOCK_KEY]
+    );
+    if (!lockRows[0].locked) {
+      result.skipped = 1;
+      return;
+    }
+
+    const now = nowOverride || (await getNow(client));
+    const holidays = await loadHolidays(client);
+    const nowKey = istDateKey(now);
+
+    // Lock every actionable grievance row so two sweepers cannot race.
+    const { rows: due } = await client.query(
+      `SELECT * FROM grievances
+        WHERE status IN ('Submitted','Acknowledged','Under review','Reopened')
+           OR status = 'Resolved'
+        FOR UPDATE SKIP LOCKED`
+    );
+
+    for (const g of due) {
+      if (g.status === 'Resolved') {
+        // Auto-close: resolved 10+ working days ago, no reply.
+        const daysSinceResolved = workingDaysBetween(
+          istDateKey(new Date(g.resolved_at)), nowKey, holidays
+        );
+        if (daysSinceResolved >= AUTO_CLOSE_DAYS) {
+          await client.query(
+            `UPDATE grievances SET status='Closed', closed_at=$2, auto_closed=TRUE,
+               updated_at=$2 WHERE id=$1`,
+            [g.id, now]
+          );
+          await audit(client, g.id, null, 'auto_close', 'status', 'Resolved', 'Closed');
+          await notify(client, [g.raised_by_id, officerForLevel(g, g.level)], g.id,
+            'auto_closed', `Grievance ${g.number} auto-closed`,
+            `No reply within ${AUTO_CLOSE_DAYS} working days of the resolution, so the grievance was closed automatically.`);
+          result.autoClosed.push(g.number);
+        }
+        continue;
+      }
+
+      // Active deadline: ack first, then resolve.
+      const activeAt = !g.acknowledged_at && g.ack_deadline
+        ? new Date(g.ack_deadline)
+        : new Date(g.resolve_deadline);
+      if (now <= activeAt) continue;
+
+      const fromLevel = g.level;
+      // Exactly-once guard: claim this (grievance, from_level) first.
+      const claim = await client.query(
+        `INSERT INTO escalations (grievance_id, from_level, to_level, reason)
+         VALUES ($1, $2, $3, $4)
+         ON CONFLICT (grievance_id, from_level) DO NOTHING RETURNING id`,
+        [g.id, fromLevel, fromLevel < 3 ? fromLevel + 1 : null,
+         fromLevel < 3 ? 'Deadline passed without action' : 'Deadline passed at final level']
+      );
+      if (claim.rowCount === 0) continue; // already escalated by another sweeper
+
+      if (fromLevel < 3) {
+        const toLevel = fromLevel + 1;
+        const newDeadline = computeDeadline(nowKey, resolveDaysForLevel(toLevel), holidays);
+        const newOfficer = officerForLevel(g, toLevel);
+        await client.query(
+          `UPDATE grievances
+              SET level=$2, current_officer_id=$3, resolve_deadline=$4,
+                  ack_deadline=NULL, acknowledged_at=NULL, updated_at=$5
+            WHERE id=$1`,
+          [g.id, toLevel, newOfficer, newDeadline, now]
+        );
+        await audit(client, g.id, null, 'escalate', 'level', String(fromLevel), String(toLevel));
+        await audit(client, g.id, null, 'escalate', 'resolve_deadline',
+          new Date(g.resolve_deadline).toISOString(), newDeadline.toISOString());
+        await notify(client, [g.raised_by_id, newOfficer, officerForLevel(g, fromLevel)], g.id,
+          'escalated', `Grievance ${g.number} escalated to Level ${toLevel}`,
+          `The deadline passed without action, so the grievance moved from Level ${fromLevel} to Level ${toLevel}. New deadline: ${newDeadline.toISOString()}.`);
+        result.escalated.push({ number: g.number, from: fromLevel, to: toLevel });
+      } else {
+        await client.query(
+          'UPDATE grievances SET breached=TRUE, updated_at=$2 WHERE id=$1',
+          [g.id, now]
+        );
+        await audit(client, g.id, null, 'breach', 'breached', 'false', 'true');
+        await notify(client, [g.raised_by_id, officerForLevel(g, 3)], g.id,
+          'breached', `Grievance ${g.number} breached`,
+          'The Level 3 deadline passed without resolution. The grievance is marked Breached.');
+        result.breached.push(g.number);
+      }
+    }
+  });
+
+  return result;
+}
+
+export function startEscalationScheduler(intervalMs = 60_000) {
+  const tick = async () => {
+    try {
+      const r = await runEscalationSweep();
+      if (r.escalated.length || r.breached.length || r.autoClosed.length) {
+        console.log('[sweep]', JSON.stringify(r));
+      }
+    } catch (err) {
+      console.error('[sweep] error', err.message);
+    }
+  };
+  tick(); // pick up anything overdue since the last run (restart-safe)
+  return setInterval(tick, intervalMs);
+}
+
+export { ageWorkingDays, addWorkingDays, istAtHour };
