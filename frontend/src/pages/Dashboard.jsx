@@ -201,12 +201,12 @@ export default function Dashboard({ user, onOpen, onFilter }) {
               <thead><tr><th>Number</th><th>Subject</th><th>Level</th><th>Status</th><th>Action</th></tr></thead>
               <tbody>
                 {data.oldest_open.map((g) => (
-                  <tr key={g.number} className="clickable" onClick={() => onOpen(g.id)}>
+                  <tr key={g.number} className="clickable" onClick={() => onOpen(g.id, g.number)}>
                     <td><strong>{g.number}</strong></td>
                     <td>{g.subject}</td>
                     <td><LevelBadge level={g.level} /></td>
                     <td><StatusBadge status={g.status} /></td>
-                    <td><button className="btn ghost small" onClick={(e) => { e.stopPropagation(); onOpen(g.id); }}>Open →</button></td>
+                    <td><button className="btn ghost small" onClick={(e) => { e.stopPropagation(); onOpen(g.id, g.number); }}>Open →</button></td>
                   </tr>
                 ))}
               </tbody>

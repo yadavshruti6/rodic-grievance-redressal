@@ -14,6 +14,7 @@ export default function NewGrievance({ user, onCreated }) {
   const [dup, setDup] = useState(null);
   const [linkTo, setLinkTo] = useState('');
   const [createdId, setCreatedId] = useState(null);
+  const [createdNumber, setCreatedNumber] = useState('');
 
   // --- Defect 1: live duplicate check -------------------------------------
   // GET /api/grievances/duplicates?contractorId&packageId&category&subject
@@ -90,9 +91,10 @@ export default function NewGrievance({ user, onCreated }) {
         setDup(created.duplicate_warning);
         setLinkTo(String(created.duplicate_warning.matches[0]?.id || ''));
         setCreatedId(created.id);
+        setCreatedNumber(created.number || '');
         return;
       }
-      onCreated(created.id);
+      onCreated(created.id, created.number);
     } catch (err) {
       // Defect 1 (integration): 409 means the backend found a similar
       // grievance and created nothing. Show its matches in the same
@@ -149,7 +151,7 @@ export default function NewGrievance({ user, onCreated }) {
             Your grievance was saved as a new case. If it is the same issue, open it and ask an officer to link it — or continue to the created grievance below.
           </p>
           <div className="btn-row">
-            <button className="btn" type="button" onClick={() => createdId && onCreated(createdId)}>
+            <button className="btn" type="button" onClick={() => createdId && onCreated(createdId, createdNumber)}>
               View created grievance →
             </button>
           </div>

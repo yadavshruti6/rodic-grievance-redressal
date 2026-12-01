@@ -1,5 +1,6 @@
 import { useEffect, useState, useCallback, useRef } from 'react';
 import { api, cachedApi, invalidateCache, getToken, fmtDate, fmtDay, fmtValue } from '../api.js';
+import { isNumericId } from '../router.js';
 import { Spinner, EmptyState, StatusBadge, LevelBadge, CategoryLabel } from '../components.jsx';
 
 const ACTION_LABELS = {
@@ -18,13 +19,59 @@ function actionLabel(to, from, role) {
   return ACTION_LABELS[to] || to;
 }
 
-export default function GrievanceDetail({ user, id, onBack, onOpen }) {
+export default function GrievanceDetail({ user, id, onBack, onOpen, onNotFound }) {
   const [g, setG] = useState(null);
   const [audit, setAudit] = useState([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [busy, setBusy] = useState(false);
+
+  // Fix pass 4 — deep links use the human grievance number
+  // (/grievances/GRV-2026-0007), but the backend's /api/grievances/:id
+  // only accepts numeric ids. A number segment is resolved to its
+  // numeric id here, via the list search (scoped to the viewer, so a
+  // contractor can never resolve another company's case). A segment
+  // that resolves to nothing is a dead deep link: the app is told once
+  // (onNotFound) and shows the list with a clear note instead of a
+  // blank or error-only page.
+  const [numericId, setNumericId] = useState(isNumericId(id) ? Number(id) : null);
+  const [resolving, setResolving] = useState(!isNumericId(id));
+  const notFoundReported = useRef(false);
+  // The parent's onNotFound changes identity every render (it closes
+  // over App's nav); hold it in a ref so the resolution effect below
+  // re-runs only when the URL segment changes, not on every keystroke.
+  const onNotFoundRef = useRef(onNotFound);
+  onNotFoundRef.current = onNotFound;
+  const reportNotFound = useCallback(() => {
+    if (notFoundReported.current) return;
+    notFoundReported.current = true;
+    onNotFoundRef.current?.(id);
+  }, [id]);
+
+  useEffect(() => {
+    notFoundReported.current = false;
+    if (isNumericId(id)) {
+      setNumericId(Number(id));
+      setResolving(false);
+      return undefined;
+    }
+    let cancelled = false;
+    setNumericId(null);
+    setResolving(true);
+    cachedApi(`/api/grievances?q=${encodeURIComponent(id)}`, 30000)
+      .then((rows) => {
+        if (cancelled) return;
+        const match = (Array.isArray(rows) ? rows : []).find(
+          (r) => String(r.number).toLowerCase() === String(id).toLowerCase()
+        );
+        if (match) setNumericId(match.id);
+        else reportNotFound();
+      })
+      .catch(() => { if (!cancelled) reportNotFound(); })
+      .finally(() => { if (!cancelled) setResolving(false); });
+    return () => { cancelled = true; };
+  }, [id, reportNotFound]);
 
   const [reason, setReason] = useState('');
   const [noteBody, setNoteBody] = useState('');
@@ -45,6 +92,9 @@ export default function GrievanceDetail({ user, id, onBack, onOpen }) {
   // are now cached briefly (15 s), a refresh keeps the loaded grievance on
   // screen, and notes/attachments update local state instead of refetching.
   const load = useCallback(async () => {
+    // A number segment (GRV-2026-0007) is still resolving to its numeric
+    // id — nothing to fetch yet; the spinner stays up meanwhile.
+    if (resolving || numericId == null) return;
     // A different grievance id must never keep showing the previous one's
     // data while the new one loads — clear and show the spinner for it.
     if (loadedId.current !== id) {
@@ -57,18 +107,22 @@ export default function GrievanceDetail({ user, id, onBack, onOpen }) {
     setError('');
     try {
       const [detail, auditRows] = await Promise.all([
-        cachedApi(`/api/grievances/${id}`, 15000),
-        cachedApi(`/api/grievances/${id}/audit`, 15000),
+        cachedApi(`/api/grievances/${numericId}`, 15000),
+        cachedApi(`/api/grievances/${numericId}/audit`, 15000),
       ]);
       hasData.current = true;
       setG(detail);
       setAudit(auditRows);
     } catch (err) {
-      setError(err.message || 'Could not load this grievance');
+      // Fix pass 4: an id that does not exist is a dead deep link, not a
+      // retryable error — hand it to the app, which shows the list with
+      // a clear "not found" note instead of a bare error page.
+      if (err.status === 404) reportNotFound();
+      else setError(err.message || 'Could not load this grievance');
     } finally {
       setLoading(false);
     }
-  }, [id]);
+  }, [id, numericId, resolving, reportNotFound]);
 
   useEffect(() => { load(); }, [load]);
 
@@ -77,7 +131,7 @@ export default function GrievanceDetail({ user, id, onBack, onOpen }) {
     setNotice('');
     setError('');
     try {
-      const updated = await api(`/api/grievances/${id}/status`, {
+      const updated = await api(`/api/grievances/${numericId}/status`, {
         method: 'POST',
         body: { to, reply: to === 'Resolved' ? reason : undefined, reason: to === 'Resolved' ? undefined : reason || undefined },
       });
@@ -85,8 +139,8 @@ export default function GrievanceDetail({ user, id, onBack, onOpen }) {
       // attachments — keep the ones already on screen instead of wiping them.
       setG((prev) => ({ ...updated, notes: prev?.notes ?? [], attachments: prev?.attachments ?? [] }));
       setReason('');
-      invalidateCache(`/api/grievances/${id}`);
-      setAudit(await api(`/api/grievances/${id}/audit`));
+      invalidateCache(`/api/grievances/${numericId}`);
+      setAudit(await api(`/api/grievances/${numericId}/audit`));
       setNotice(`Status changed to “${to}”.`);
     } catch (err) {
       setError(err.message || 'Status change failed');
@@ -104,7 +158,7 @@ export default function GrievanceDetail({ user, id, onBack, onOpen }) {
       // The create-note endpoint returns the saved note row (without
       // author_name) — append it locally instead of refetching the whole
       // grievance (defect 8: no more full "Loading grievance…" flash).
-      const created = await api(`/api/grievances/${id}/notes`, {
+      const created = await api(`/api/grievances/${numericId}/notes`, {
         method: 'POST',
         body: { body: noteBody.trim(), is_internal: noteInternal },
       });
@@ -112,7 +166,7 @@ export default function GrievanceDetail({ user, id, onBack, onOpen }) {
         ...prev,
         notes: [...(prev.notes || []), { ...created, author_name: user.name }],
       } : prev));
-      invalidateCache(`/api/grievances/${id}`);
+      invalidateCache(`/api/grievances/${numericId}`);
       setNoteBody('');
       setNoteInternal(false);
       setNotice(noteInternal ? 'Internal note added — contractors cannot see it.' : 'Note added.');
@@ -134,12 +188,12 @@ export default function GrievanceDetail({ user, id, onBack, onOpen }) {
       form.append('is_internal', String(fileInternal));
       // Append the returned attachment row locally (defect 8) instead of a
       // full refetch; the upload endpoint returns the saved row.
-      const created = await api(`/api/grievances/${id}/attachments`, { method: 'POST', form });
+      const created = await api(`/api/grievances/${numericId}/attachments`, { method: 'POST', form });
       setG((prev) => (prev ? {
         ...prev,
         attachments: [...(prev.attachments || []), created],
       } : prev));
-      invalidateCache(`/api/grievances/${id}`);
+      invalidateCache(`/api/grievances/${numericId}`);
       setFile(null);
       setFileInternal(false);
       e.target.reset();
@@ -172,7 +226,7 @@ export default function GrievanceDetail({ user, id, onBack, onOpen }) {
   // Stretch (1 Dec 2026): PDF acknowledgement letter — public fields only.
   const downloadLetter = async () => {
     try {
-      const res = await fetch(`/api/grievances/${id}/acknowledgement.pdf`, {
+      const res = await fetch(`/api/grievances/${numericId}/acknowledgement.pdf`, {
         headers: { Authorization: `Bearer ${getToken()}` },
       });
       if (!res.ok) throw new Error(`Download failed (${res.status})`);
@@ -194,12 +248,12 @@ export default function GrievanceDetail({ user, id, onBack, onOpen }) {
     setBusy(true);
     setError('');
     try {
-      const updated = await api(`/api/grievances/${id}/satisfaction`, {
+      const updated = await api(`/api/grievances/${numericId}/satisfaction`, {
         method: 'POST',
         body: { rating, comment: ratingComment.trim() || undefined },
       });
       setG(updated);
-      invalidateCache(`/api/grievances/${id}`);
+      invalidateCache(`/api/grievances/${numericId}`);
       setNotice('Thank you — your rating was recorded.');
     } catch (err) {
       setError(err.message || 'Could not save the rating');

@@ -188,7 +188,7 @@ export default function Grievances({ user, preset, onOpen, onNew }) {
               </thead>
               <tbody>
                 {visible.map((g) => (
-                  <tr key={g.id} className="clickable" onClick={() => onOpen(g.id)}>
+                  <tr key={g.id} className="clickable" onClick={() => onOpen(g.id, g.number)}>
                     <td><strong>{g.number}</strong><br /><span className="muted">{g.company_name}</span></td>
                     <td>{g.subject}</td>
                     <td><CategoryLabel category={g.category} /></td>
@@ -197,7 +197,7 @@ export default function Grievances({ user, preset, onOpen, onNew }) {
                     <td><StatusBadge status={g.status} /></td>
                     <td className="num">{g.age_working_days != null ? `${g.age_working_days} wd` : '—'}</td>
                     <td className="num">{fmtDay(g.resolve_deadline)}</td>
-                    <td><button className="btn ghost small" onClick={(e) => { e.stopPropagation(); onOpen(g.id); }}>Open →</button></td>
+                    <td><button className="btn ghost small" onClick={(e) => { e.stopPropagation(); onOpen(g.id, g.number); }}>Open →</button></td>
                   </tr>
                 ))}
               </tbody>

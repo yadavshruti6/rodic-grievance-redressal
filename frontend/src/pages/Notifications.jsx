@@ -79,7 +79,7 @@ export default function Notifications({ onOpen, onRead }) {
               </div>
               <div style={{ display: 'flex', flexDirection: 'column', gap: 6, alignItems: 'flex-end' }}>
                 {!n.is_read && <button className="btn ghost small" onClick={() => markRead(n)}>Mark read</button>}
-                {n.grievance_id && <button className="btn ghost small" onClick={() => { markRead(n); onOpen(n.grievance_id); }}>Open →</button>}
+                {n.grievance_id && <button className="btn ghost small" onClick={() => { markRead(n); onOpen(n.grievance_id, n.grievance_number); }}>Open →</button>}
               </div>
             </div>
           ))

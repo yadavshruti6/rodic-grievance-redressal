@@ -14,7 +14,7 @@
     "build": "vite build",
     "dev": "vite --host 0.0.0.0 --port 5173",
     "preview": "vite preview --host 0.0.0.0 --port 4173",
-    "test": "node --test src/api.test.js"
+    "test": "node --test src/api.test.js src/router.test.js"
   },
   "type": "module",
   "version": "1.0.0"
