@@ -1,5 +1,5 @@
 import { useEffect, useState, useCallback } from 'react';
-import { api, getLastServerTime, fmtDate, fmtDay, CATEGORIES, roleLabel } from '../api.js';
+import { api, fetchAdminAudit, getLastServerTime, fmtDate, fmtDay, CATEGORIES, roleLabel } from '../api.js';
 import { Spinner, EmptyState } from '../components.jsx';
 
 /** Format a Date as a `datetime-local` value in IST (for the test-clock input). */
@@ -97,7 +97,7 @@ export default function Admin() {
         api('/api/admin/test-clock'),
         api('/api/admin/outbox'),
         api('/api/admin/companies'),
-        api('/api/admin/audit'),
+        fetchAdminAudit(),
       ]);
       setRules(r); setHolidays(h); setUsers(u); setPackages(p); setCompanies(co);
       applyClockResponse(c);
@@ -111,6 +111,16 @@ export default function Admin() {
   }, [applyClockResponse]);
 
   useEffect(() => { load(); }, [load]);
+
+  // Fix pass 9: the Admin audit tab used to load once on mount and never
+  // again — a user/package/rule added in this session only appeared after
+  // a full page reload. Refetch the audit list after every admin mutation
+  // that writes an audit row, and whenever the audit tab is opened.
+  const refreshAudit = useCallback(async () => {
+    try { setAdminAudit(await fetchAdminAudit()); } catch { /* keep the last list */ }
+  }, []);
+
+  useEffect(() => { if (tab === 'audit') refreshAudit(); }, [tab, refreshAudit]);
 
   const officers = (level) => users.filter((u) => u.role === `officer_l${level}`);
   const allOfficers = users.filter((u) => u.role.startsWith('officer'));
@@ -183,6 +193,7 @@ export default function Admin() {
       setUsers((prev) => [...prev, { ...created, company: companies.find((c) => c.id === created.company_id)?.name || null }].sort((a, b) => String(a.name).localeCompare(String(b.name))));
       setUserForm({ name: '', email: '', role: '', company_id: '' });
       setNotice(`User ${created.name} added (demo password rodic123).`);
+      await refreshAudit();
     } catch (err) { setError(err.message); } finally { setBusy(false); }
   };
 
@@ -194,6 +205,21 @@ export default function Admin() {
       setPackages((prev) => [...prev, created].sort((a, b) => String(a.code).localeCompare(String(b.code))));
       setPkgForm({ code: '', name: '' });
       setNotice(`Package ${created.code} added.`);
+      await refreshAudit();
+    } catch (err) { setError(err.message); } finally { setBusy(false); }
+  };
+
+  // Fix pass 9: Admin can delete a package the UI could only create.
+  // The server refuses (400) a package still named by a routing rule or
+  // a grievance and says which — that message is shown as the error.
+  const deletePackage = async (code) => {
+    if (!window.confirm(`Delete package ${code}? This cannot be undone.`)) return;
+    setBusy(true); setError(''); setNotice('');
+    try {
+      await api(`/api/admin/packages/${encodeURIComponent(code)}`, { method: 'DELETE' });
+      setPackages((prev) => prev.filter((p) => p.code !== code));
+      setNotice(`Package ${code} deleted.`);
+      await refreshAudit();
     } catch (err) { setError(err.message); } finally { setBusy(false); }
   };
 
@@ -563,10 +589,10 @@ export default function Admin() {
           <h3 style={{ marginTop: 22 }}>Packages</h3>
           <div className="table-wrap">
             <table>
-              <thead><tr><th>Code</th><th>Name</th></tr></thead>
+              <thead><tr><th>Code</th><th>Name</th><th>Action</th></tr></thead>
               <tbody>
                 {packages.map((p) => (
-                  <tr key={p.id}><td>{p.code}</td><td>{p.name}</td></tr>
+                  <tr key={p.id}><td>{p.code}</td><td>{p.name}</td><td><button className="btn ghost small" onClick={() => deletePackage(p.code)} disabled={busy}>Delete</button></td></tr>
                 ))}
               </tbody>
             </table>
@@ -596,7 +622,13 @@ export default function Admin() {
           <p className="sub">
             Every admin config change — users, packages and routing rules — who made it and when.
             Grievance audit rows live on each grievance’s detail page; this tab is for config only.
+            {/* Fix pass 9: the list refetches whenever this tab is opened
+                and after every admin change, so new rows appear without a
+                page reload. The button below refetches on demand. */}
           </p>
+          <div className="btn-row" style={{ marginTop: 0, marginBottom: 12 }}>
+            <button className="btn ghost small" type="button" onClick={refreshAudit} disabled={busy}>↻ Refresh audit trail</button>
+          </div>
           {adminAudit.length === 0 ? (
             <EmptyState icon="📜" title="No admin changes yet" text="User, package and routing-rule changes will appear here." />
           ) : (

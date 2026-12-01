@@ -25,11 +25,24 @@ globalThis.localStorage = {
 
 // The "server" answers /api/dashboard differently per session token —
 // the admin sees global figures, the contractor only their own company.
+// The audit endpoint answers with admin audit rows (fix pass 9).
 const ADMIN_DASH = { totals: { total: 8, open: 6 }, scope: 'admin-global' };
 const CONTRACTOR_DASH = { totals: { total: 2, open: 2 }, scope: 'contractor-own-company' };
+const AUDIT_ROWS = [
+  { id: 1, action: 'admin_package_created', field: 'package', old_value: null, new_value: 'PKG-1 — Test', created_at: '2026-12-01T10:00:00.000Z', actor_name: 'Anita Deshmukh' },
+  { id: 2, action: 'admin_package_deleted', field: 'package', old_value: 'PKG-0 — Old', new_value: null, created_at: '2026-12-01T11:00:00.000Z', actor_name: 'Anita Deshmukh' },
+];
 let fetchCalls = 0;
 globalThis.fetch = async (url, opts = {}) => {
   fetchCalls += 1;
+  if (String(url).endsWith('/api/admin/audit')) {
+    return {
+      ok: true,
+      status: 200,
+      headers: { get: () => null },
+      text: async () => JSON.stringify(AUDIT_ROWS),
+    };
+  }
   const auth = (opts.headers && opts.headers.Authorization) || '';
   const payload = auth === 'Bearer token-contractor' ? CONTRACTOR_DASH : ADMIN_DASH;
   return {
@@ -105,6 +118,27 @@ describe('cachedApi user scoping (fix pass 3)', () => {
       '/api/grievances/1/acknowledgement.pdf',
     );
     assert.equal(apiUrl('/api/grievances/export.xlsx'), '/api/grievances/export.xlsx');
+  });
+});
+
+describe('fetchAdminAudit (fix pass 9)', () => {
+  it('hits /api/admin/audit and returns the rows', async () => {
+    const rows = await api.fetchAdminAudit();
+    assert.equal(rows.length, 2);
+    assert.equal(rows[0].action, 'admin_package_created');
+    assert.equal(rows[1].action, 'admin_package_deleted');
+    assert.equal(rows[1].old_value, 'PKG-0 — Old');
+  });
+
+  it('refetches on every call — the audit tab must never serve a stale list', async () => {
+    // Fix pass 9 regression: the Admin audit tab used to load once on
+    // mount and never again, so a change made in the session only
+    // appeared after a full page reload. fetchAdminAudit bypasses the
+    // GET cache entirely; each call is a fresh request.
+    fetchCalls = 0;
+    await api.fetchAdminAudit();
+    await api.fetchAdminAudit();
+    assert.equal(fetchCalls, 2, 'each refresh must hit the server');
   });
 });
 

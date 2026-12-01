@@ -8,7 +8,7 @@ import assert from 'node:assert/strict';
 
 process.env.DATABASE_URL = 'postgres://rodic:rodic@127.0.0.1:5432/rodic_test_api';
 
-const { testPool, resetDb, seedMinimal } = await import('./helpers.js');
+const { testPool, resetDb, seedMinimal, insertGrievance } = await import('./helpers.js');
 const { createApp } = await import('../src/index.js');
 const { setActiveVariant } = await import('../src/variants.js');
 const { computeDeadline, istDateKey } = await import('../src/workingDays.js');
@@ -635,6 +635,54 @@ describe('grievance API', () => {
     const l1 = await login('l1@test.demo');
     r = await api(`/api/grievances/${fresh.id}/notes`, json('POST', l1, { body: 'Assigned officer note.' }));
     await expectStatus(r, 201, 'assigned officer adds a note');
+  });
+
+  it('admin can delete an unreferenced package; referenced ones are refused with a clear 400 (fix pass 9)', async () => {
+    const admin = await login('admin@test.demo');
+    // Unreferenced package: delete succeeds, leaves the list, and writes
+    // an admin audit row (old_value carries the deleted code + name).
+    let r = await api('/api/admin/packages', json('POST', admin, { code: 'PKG-DEL', name: 'Deletable Package' }));
+    await expectStatus(r, 201, 'create deletable package');
+    r = await api('/api/admin/packages/PKG-DEL', json('DELETE', admin));
+    await expectStatus(r, 200, 'delete unreferenced package');
+    assert.equal((await r.json()).code, 'PKG-DEL');
+    const list = await (await api('/api/admin/packages', json('GET', admin))).json();
+    assert.ok(!list.some((p) => p.code === 'PKG-DEL'), 'deleted package must leave the list');
+    const audit = await (await api('/api/admin/audit', json('GET', admin))).json();
+    assert.ok(audit.some((a) => a.action === 'admin_package_deleted'
+      && String(a.old_value || '').includes('PKG-DEL')),
+      'deletion must be audited (scope admin, old_value carries the code)');
+    // Deleting again is a 404, not a 500.
+    r = await api('/api/admin/packages/PKG-DEL', json('DELETE', admin));
+    assert.equal(r.status, 404);
+    // The seeded package is referenced by a routing rule (and by
+    // grievances from earlier tests): 400, and the message names the
+    // reference instead of surfacing a foreign-key error.
+    r = await api('/api/admin/packages/PKG-T', json('DELETE', admin));
+    assert.equal(r.status, 400);
+    assert.match((await r.json()).error, /routing rule/);
+    // A package referenced ONLY by a grievance is refused too (inserted
+    // directly — the API refuses to raise a grievance with no routing
+    // rule, so the rule itself must not be the reference here).
+    r = await api('/api/admin/packages', json('POST', admin, { code: 'PKG-GRV', name: 'Grievance Package' }));
+    await expectStatus(r, 201, 'create grievance package');
+    const grvPkg = await r.json();
+    await insertGrievance(pool, {
+      number: 'GRV-2026-0099', company_id: ids.company, raised_by_id: ids.contractor,
+      package_id: grvPkg.id, category: 'payment_delay',
+      subject: 'Grievance on the to-be-kept package',
+      l1: ids.l1, l2: ids.l2, l3: ids.l3,
+      submitted_at: '2026-12-04T11:30:00.000Z', sla_start_date: '2026-12-04',
+      ack_deadline: '2026-12-08T12:30:00.000Z', resolve_deadline: '2026-12-15T12:30:00.000Z',
+    });
+    r = await api('/api/admin/packages/PKG-GRV', json('DELETE', admin));
+    assert.equal(r.status, 400);
+    const grvErr = (await r.json()).error;
+    assert.match(grvErr, /grievance/);
+    assert.doesNotMatch(grvErr, /routing rule/);
+    // A contractor cannot delete packages at all.
+    r = await api('/api/admin/packages/PKG-GRV', json('DELETE', contractorToken));
+    assert.equal(r.status, 403);
   });
 
   it('never sends the officer reason to the contractor in notifications', async () => {

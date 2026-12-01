@@ -67,6 +67,15 @@ export function setToken(t) {
 }
 export function getToken() { return token; }
 
+/**
+ * Fetch the admin config audit trail (fix pass 9). Deliberately NOT
+ * cached: the Admin audit tab must show the latest rows after every
+ * admin mutation, and a cached list is exactly how the tab used to go
+ * stale until a full page reload. Callers refetch on demand (tab open,
+ * after a mutation, manual Refresh) — see pages/Admin.jsx.
+ */
+export const fetchAdminAudit = () => api('/api/admin/audit');
+
 export async function api(path, { method = 'GET', body, form } = {}) {
   const headers = {};
   if (token) headers.Authorization = `Bearer ${token}`;

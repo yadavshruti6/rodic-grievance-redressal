@@ -16,7 +16,7 @@ an escalation happen in minutes instead of days.
 
 This project came together in a single focused build session — one overnight
 shift, start to finish. The brief landed in the evening; by the next morning
-there was a working portal, 85 backend + 19 frontend tests passing, and a deployment plan. That pace
+there was a working portal, 86 backend + 21 frontend tests passing, and a deployment plan. That pace
 was only possible because the hard part was done first: before writing any UI,
 the SLA rules were pinned down on paper — what counts as a working day, when
 the clock starts, when it pauses, and exactly what "escalate" means. The
@@ -347,7 +347,7 @@ npm test
 ```
 
 ```
-ℹ pass 85
+ℹ pass 86
 ℹ fail 0
 ```
 
@@ -534,7 +534,7 @@ rodic-case-study/
 │   ├── src/                   # index, db, clock, workingDays, auth,
 │   │   ├── routes/            #   routes/, services/
 │   │   └── services/
-│   ├── tests/                 # 85 automated tests
+│   ├── tests/                 # 86 automated tests
 │   ├── Dockerfile / docker-entrypoint.sh
 │   └── .env.example
 ├── frontend/                  # React (Vite) SPA

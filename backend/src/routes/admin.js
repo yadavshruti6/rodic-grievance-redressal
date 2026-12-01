@@ -376,4 +376,43 @@ router.post('/packages', async (req, res, next) => {
   }
 });
 
+// Fix pass 9: Admin can delete a package — but only one nothing
+// references. A package named by a routing rule or by a grievance cannot
+// be deleted: the foreign keys would refuse it anyway, so check first and
+// say so plainly (400) instead of surfacing a 23503. The deletion writes
+// an audit row (scope 'admin'), like every other admin config change.
+router.delete('/packages/:code', async (req, res, next) => {
+  try {
+    const code = String(req.params.code || '').trim();
+    if (!code) return res.status(404).json({ error: 'Package not found' });
+    const deleted = await withTx(async (client) => {
+      const { rows: [pkg] } = await client.query(
+        'SELECT id, code, name FROM packages WHERE code = $1', [code]);
+      if (!pkg) return null;
+      const { rows: [ruleRef] } = await client.query(
+        'SELECT COUNT(*)::int AS n FROM routing_rules WHERE package_id = $1', [pkg.id]);
+      const { rows: [grvRef] } = await client.query(
+        'SELECT COUNT(*)::int AS n FROM grievances WHERE package_id = $1', [pkg.id]);
+      if (ruleRef.n > 0 || grvRef.n > 0) {
+        const parts = [];
+        if (ruleRef.n > 0) parts.push(`${ruleRef.n} routing rule${ruleRef.n === 1 ? '' : 's'}`);
+        if (grvRef.n > 0) parts.push(`${grvRef.n} grievance${grvRef.n === 1 ? '' : 's'}`);
+        const err = new Error(
+          `Package ${code} cannot be deleted — it is still used by ${parts.join(' and ')}. Remove the reference first.`);
+        err.status = 400;
+        throw err;
+      }
+      await client.query('DELETE FROM packages WHERE id = $1', [pkg.id]);
+      await auditAdmin(client, req.user.id, 'admin_package_deleted', 'package',
+        `${pkg.code} — ${pkg.name}`, null);
+      return pkg;
+    });
+    if (!deleted) return res.status(404).json({ error: 'Package not found' });
+    res.json({ ok: true, code: deleted.code, name: deleted.name });
+  } catch (err) {
+    if (err.status) return res.status(err.status).json({ error: err.message });
+    next(err);
+  }
+});
+
 export default router;

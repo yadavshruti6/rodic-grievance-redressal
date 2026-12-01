@@ -21,7 +21,7 @@ Anything not yet proven is marked honestly below.
 - **Rule:** L1 acknowledge 2 working days, resolve 7; L2/L3 resolve 5 each.
   Skip Sundays, 2nd + 4th Saturdays, DB holidays. Raised after 18:00 counts
   from the next working day.
-- **Evidence:** `tests/workingDays.test.js` (part of 85 backend tests passing) covers
+- **Evidence:** `tests/workingDays.test.js` (part of 86 backend tests passing) covers
   after-18:00 rollover, Sundays, 2nd/4th Saturdays and holidays. Live:
   raised Fri 2026-12-04 17:00 IST (Mon 2026-12-07 is a seeded holiday) →
   SLA start Fri 2026-12-04, ack Tue 2026-12-08 18:00 IST, resolve Tue
@@ -103,8 +103,8 @@ Anything not yet proven is marked honestly below.
   calculator and escalation.
 - **Evidence:** `UPDATE audit_log …` is rejected live ("audit_log is
   append-only", trigger `forbid_audit_mutation`); DELETE is likewise
-  blocked. `npm test`: **85 pass, 0 fail** backend (workingDays, escalation,
-  dashboard, outbox, api, nudge, auth) + **19 pass, 0 fail** frontend.
+  blocked. `npm test`: **86 pass, 0 fail** backend (workingDays, escalation,
+  dashboard, outbox, api, nudge, auth) + **21 pass, 0 fail** frontend.
   Detail screen shows the full trail with actor and timestamp.
 - **Fix pass 7:** attachment uploads and admin config changes
   (users/packages/routing rules) now write audit rows too
@@ -196,10 +196,39 @@ Anything not yet proven is marked honestly below.
   (clock to 2 Dec 17:00 IST; sweep 1 nudges GRV-2026-0003, sweep 2
   nudges nothing; exactly 4 notifications + 1 audit row).
 - Suite now **85/85 backend + 19/19 frontend** (was 82/82 + 19/19).
-  Live re-verification of fix pass 8 is still owed after its push +
-  Render redeploy: Admin tabs load with no banner, routing dropdowns
-  populated, empty-L2/L3 rule → 400 with the clear message, Admin
-  audit lists rows.
+  Live re-verification of fix pass 8 is DONE 18:53–18:55 IST 1 Dec:
+  Admin tabs all load with no banner, Users/Packages/Routing dropdowns
+  populated, empty-L2/L3 rule refused, Admin audit lists rows, both
+  demo logins work. One live gap found in the same check: the Admin UI
+  has no package-delete feature, and the Admin audit tab only updates
+  after a full page reload — both fixed in fix pass 9 below.
+
+## Fix pass 9 (1 Dec 2026 evening — Admin completeness: package delete + audit live-refresh)
+- **Gap 1 — no package delete.** The Admin "Users & packages" tab could
+  only create packages. A verification package created live
+  (PKG-TEST8, fix-pass-8 check) could not be removed from the UI at
+  all. Fix: `DELETE /api/admin/packages/:code` (admin-only) + a Delete
+  button with confirm in the Packages table. A package still named by
+  a routing rule or a grievance is refused with a clear 400 naming the
+  reference (the foreign keys would refuse it anyway); the deletion
+  writes an `admin_package_deleted` audit row (scope 'admin').
+- **Gap 2 — Admin audit tab went stale.** The audit list loaded once on
+  mount and never again, so a user/package/rule added in the session
+  only appeared after a full page reload. Fix: the list refetches
+  whenever the audit tab is opened, after every admin mutation that
+  writes an audit row, and via a manual "Refresh audit trail" button
+  (`fetchAdminAudit()` in `api.js` deliberately bypasses the GET
+  cache — a cached list is exactly how the tab went stale).
+- **Proof:** backend 85 → 86 (new test in `tests/api.test.js`:
+  unreferenced delete succeeds + leaves the list + audits; re-delete
+  404; rule-referenced and grievance-referenced deletes 400 with the
+  reference named; contractor delete 403); frontend 19 → 21 (new
+  `fetchAdminAudit` tests: hits the endpoint, refetches on every call).
+- Suite now **86/86 backend + 21/21 frontend** (was 85/85 + 19/19).
+  Live verification of fix pass 9 is owed after its push + Render
+  redeploy: delete PKG-TEST8 and PKG-TEST7 from the live UI and confirm
+  they leave the list and the Routing dropdown; add a package live and
+  watch the Admin audit tab show it without a reload.
 
 ## Verification note (30 Nov 2026, post-build audit)
 - First full test run after the build: **25/27 passing**. The 2 failures were the two most important behaviours — SLA deadlines and clock pause.
