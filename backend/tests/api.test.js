@@ -459,6 +459,47 @@ describe('grievance API', () => {
     assert.ok(!text.includes('INTERNAL SECRET'), 'letter must never contain internal-note text');
   });
 
+  it('resolves grievance numbers in the detail route and never 500s on bad ids', async () => {
+    // The shared grievance is GRV-2026-0001; its number must resolve.
+    const admin = await login('admin@test.demo');
+    let r = await api('/api/grievances/GRV-2026-0001', json('GET', admin));
+    await expectStatus(r, 200, 'detail by grievance number');
+    let g = await r.json();
+    assert.equal(g.number, 'GRV-2026-0001');
+    // Unknown number and garbage ids are 404, never 500 (previously
+    // Number("GRV-...") was NaN and pg threw "invalid input syntax").
+    r = await api('/api/grievances/GRV-2026-9999', json('GET', admin));
+    assert.equal(r.status, 404);
+    r = await api('/api/grievances/not-an-id', json('GET', admin));
+    assert.equal(r.status, 404);
+    r = await api('/api/grievances/99999', json('GET', admin));
+    assert.equal(r.status, 404);
+    // The acknowledgement PDF also accepts the number form.
+    r = await api('/api/grievances/GRV-2026-0001/acknowledgement.pdf', json('GET', contractorToken));
+    assert.equal(r.status, 200);
+    // Invalid list filters are 400, not 500.
+    r = await api('/api/grievances?level=abc', json('GET', admin));
+    assert.equal(r.status, 400);
+    r = await api('/api/grievances?package_id=abc', json('GET', admin));
+    assert.equal(r.status, 400);
+    // A fresh grievance's number resolves on the audit + status routes too.
+    r = await api('/api/grievances', json('POST', contractorToken, {
+      package_id: ids.package,
+      category: 'payment_delay',
+      subject: 'Retention money of Rs 4,00,000 not released after defect liability period',
+      description: 'Retention money has not been released after the defect liability period ended.',
+    }));
+    await expectStatus(r, 201, 'create fresh grievance for number routes');
+    const fresh = await r.json();
+    r = await api(`/api/grievances/${fresh.number}/audit`, json('GET', admin));
+    await expectStatus(r, 200, 'audit by grievance number');
+    const l1 = await login('l1@test.demo');
+    r = await api(`/api/grievances/${fresh.number}/status`, json('POST', l1, { to: 'Acknowledged' }));
+    await expectStatus(r, 200, 'status by grievance number');
+    const updated = await r.json();
+    assert.equal(updated.status, 'Acknowledged');
+  });
+
   it('lets the raising contractor rate a Closed grievance once, 1-5', async () => {
     // The shared grievance is Under review at Level 3 after the variant C
     // test — only its CURRENT officer (L3) may resolve it.

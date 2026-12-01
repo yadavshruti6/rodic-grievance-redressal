@@ -128,6 +128,7 @@ router.post('/holidays', async (req, res, next) => {
 
 router.delete('/holidays/:id', async (req, res, next) => {
   try {
+    if (!/^\d+$/.test(req.params.id)) return res.status(404).json({ error: 'Holiday not found' });
     await pool.query('DELETE FROM holidays WHERE id = $1', [Number(req.params.id)]);
     res.json({ ok: true });
   } catch (err) { next(err); }

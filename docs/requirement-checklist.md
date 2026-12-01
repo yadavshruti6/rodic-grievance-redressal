@@ -98,7 +98,8 @@ Anything not yet proven is marked honestly below.
   calculator and escalation.
 - **Evidence:** `UPDATE audit_log …` is rejected live ("audit_log is
   append-only", trigger `forbid_audit_mutation`); DELETE is likewise
-  blocked. `npm test`: **27 pass, 0 fail** (workingDays, escalation, api).
+  blocked. `npm test`: **66 pass, 0 fail** backend (workingDays, escalation,
+  dashboard, outbox, api) + **16 pass, 0 fail** frontend.
   Detail screen shows the full trail with actor and timestamp.
 
 ## Status flow & rules — ✅ Verified

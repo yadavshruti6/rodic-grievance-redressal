@@ -47,6 +47,22 @@ async function nextNumber(client, submittedAt) {
   return `GRV-${year}-${String(rows[0].n).padStart(4, '0')}`;
 }
 
+/**
+ * Resolve a grievance identifier from the URL: a numeric id, or a grievance
+ * number such as GRV-2026-0007. Anything else resolves to null (→ 404).
+ * Previously Number(param) turned "GRV-2026-0007" into NaN and pg threw
+ * "invalid input syntax for type integer" — an HTTP 500 on a public route.
+ * `db` is the pool or a transaction client (both expose .query).
+ */
+async function resolveGrievanceId(db, param) {
+  if (/^\d+$/.test(param)) return Number(param);
+  if (/^GRV-\d{4}-\d{4}$/.test(param)) {
+    const { rows } = await db.query('SELECT id FROM grievances WHERE number = $1', [param]);
+    return rows[0] ? rows[0].id : null;
+  }
+  return null;
+}
+
 /** Notify helper lives in services/notifications.js (gap c): it takes an
  * idempotency key, so a retried call with the same key cannot
  * double-notify. See the status route for the `Idempotency-Key` header. */
@@ -188,9 +204,15 @@ router.get('/', requireAuth, async (req, res, next) => {
     const params = [];
     let where = 'WHERE 1=1' + scopeClause(req.user, params);
     if (req.query.status) { params.push(req.query.status); where += ` AND g.status = $${params.length}`; }
-    if (req.query.level) { params.push(Number(req.query.level)); where += ` AND g.level = $${params.length}`; }
+    if (req.query.level) {
+      if (!/^\d+$/.test(req.query.level)) return res.status(400).json({ error: 'level must be an integer' });
+      params.push(Number(req.query.level)); where += ` AND g.level = $${params.length}`;
+    }
     if (req.query.category) { params.push(req.query.category); where += ` AND g.category = $${params.length}`; }
-    if (req.query.package_id) { params.push(Number(req.query.package_id)); where += ` AND g.package_id = $${params.length}`; }
+    if (req.query.package_id) {
+      if (!/^\d+$/.test(req.query.package_id)) return res.status(400).json({ error: 'package_id must be an integer' });
+      params.push(Number(req.query.package_id)); where += ` AND g.package_id = $${params.length}`;
+    }
     if (req.query.q) {
       params.push(`%${req.query.q}%`);
       where += ` AND (g.subject ILIKE $${params.length} OR g.number ILIKE $${params.length})`;
@@ -240,6 +262,9 @@ router.get('/duplicates', requireAuth, async (req, res, next) => {
       }
       companyId = rows[0].company_id;
     } else if (req.query.company_id) {
+      if (!/^\d+$/.test(req.query.company_id)) {
+        return res.status(400).json({ error: 'company_id must be an integer' });
+      }
       companyId = Number(req.query.company_id);
     } else {
       return res.status(400).json({ error: 'company_id or contractorId is required' });
@@ -431,7 +456,9 @@ router.get('/export.xlsx', requireAuth, async (req, res, next) => {
 // ------------------------------------------------------------ detail
 router.get('/:id', requireAuth, async (req, res, next) => {
   try {
-    const params = [Number(req.params.id)];
+    const id = await resolveGrievanceId(pool, req.params.id);
+    if (id === null) return res.status(404).json({ error: 'Grievance not found' });
+    const params = [id];
     const where = scopeClause(req.user, params);
     const { rows } = await pool.query(
       `SELECT g.*, p.code AS package_code, p.name AS package_name,
@@ -471,7 +498,9 @@ router.get('/:id', requireAuth, async (req, res, next) => {
 // `compress: false` keeps the text findable in the file (and testable).
 router.get('/:id/acknowledgement.pdf', requireAuth, async (req, res, next) => {
   try {
-    const params = [Number(req.params.id)];
+    const id = await resolveGrievanceId(pool, req.params.id);
+    if (id === null) return res.status(404).json({ error: 'Grievance not found' });
+    const params = [id];
     const where = scopeClause(req.user, params);
     const { rows } = await pool.query(
       `SELECT g.*, p.code AS package_code, p.name AS package_name,
@@ -528,8 +557,10 @@ router.post('/:id/status', requireAuth, async (req, res, next) => {
     const updated = await withTx(async (client) => {
       const now = await getNow(client);
       const holidays = await loadHolidays(client);
+      const id = await resolveGrievanceId(client, req.params.id);
+      if (id === null) { res.status(404).json({ error: 'Grievance not found' }); return null; }
       const { rows } = await client.query(
-        'SELECT * FROM grievances WHERE id = $1 FOR UPDATE', [Number(req.params.id)]
+        'SELECT * FROM grievances WHERE id = $1 FOR UPDATE', [id]
       );
       const g = rows[0];
       if (!g) { res.status(404).json({ error: 'Grievance not found' }); return null; }
@@ -697,7 +728,9 @@ router.post('/:id/satisfaction', requireAuth, async (req, res, next) => {
       return res.status(400).json({ error: 'comment must be at most 500 characters' });
     }
     const updated = await withTx(async (client) => {
-      const { rows } = await client.query('SELECT * FROM grievances WHERE id = $1', [Number(req.params.id)]);
+      const id = await resolveGrievanceId(client, req.params.id);
+      if (id === null) { res.status(404).json({ error: 'Grievance not found' }); return null; }
+      const { rows } = await client.query('SELECT * FROM grievances WHERE id = $1', [id]);
       const g = rows[0];
       if (!g) { res.status(404).json({ error: 'Grievance not found' }); return null; }
       if (req.user.role !== 'contractor' || g.raised_by_id !== req.user.id) {
@@ -765,7 +798,9 @@ router.post('/:id/attachments', requireAuth, upload.single('file'), async (req, 
       fs.unlinkSync(req.file.path);
       return res.status(403).json({ error: 'Contractors cannot add internal attachments' });
     }
-    const { rows } = await pool.query('SELECT * FROM grievances WHERE id = $1', [Number(req.params.id)]);
+    const id = await resolveGrievanceId(pool, req.params.id);
+    if (id === null) { fs.unlinkSync(req.file.path); return res.status(404).json({ error: 'Grievance not found' }); }
+    const { rows } = await pool.query('SELECT * FROM grievances WHERE id = $1', [id]);
     const g = rows[0];
     if (!g) { fs.unlinkSync(req.file.path); return res.status(404).json({ error: 'Grievance not found' }); }
     if (req.user.role === 'contractor' && g.company_id !== req.user.company_id) {
@@ -783,6 +818,7 @@ router.post('/:id/attachments', requireAuth, upload.single('file'), async (req, 
 
 router.get('/attachments/:attId/download', requireAuth, async (req, res, next) => {
   try {
+    if (!/^\d+$/.test(req.params.attId)) return res.status(404).json({ error: 'Attachment not found' });
     const { rows } = await pool.query(
       `SELECT a.*, g.company_id FROM attachments a
         JOIN grievances g ON g.id = a.grievance_id WHERE a.id = $1`,
@@ -808,7 +844,9 @@ router.get('/:id/audit', requireAuth, async (req, res, next) => {
     // Scope first, exactly like the detail route: contractors only their
     // own company's grievances (404 otherwise — no existence leak),
     // officers only cases they handle/handled, admin all.
-    const params = [Number(req.params.id)];
+    const id = await resolveGrievanceId(pool, req.params.id);
+    if (id === null) return res.status(404).json({ error: 'Grievance not found' });
+    const params = [id];
     const where = scopeClause(req.user, params);
     const { rows: scoped } = await pool.query(
       'SELECT g.id, g.company_id FROM grievances g WHERE g.id = $1' + where,
@@ -819,7 +857,7 @@ router.get('/:id/audit', requireAuth, async (req, res, next) => {
       `SELECT a.*, u.name AS actor_name FROM audit_log a
         LEFT JOIN users u ON u.id = a.actor_id
         WHERE a.grievance_id = $1 ORDER BY a.created_at, a.id`,
-      [Number(req.params.id)]
+      [id]
     );
     // Defect 2: contractors NEVER receive internal-note audit entries.
     res.json(visibleAudit(rows, req.user));

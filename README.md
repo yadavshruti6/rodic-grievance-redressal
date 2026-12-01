@@ -244,10 +244,9 @@ their own company's grievances.
   is Mon–Sat except Sundays, 2nd + 4th Saturdays, and rows in the `holidays`
   table. `addWorkingDays`/`workingDaysBetween` are pure functions and are
   unit-tested.
-- **Escalation:** a 60-second timer plus a sweep on boot, AND a persistent
-  Render Cron Job (`rodic-sweep`, every 5 min — see below) that calls
-  `POST /api/admin/sweep` with a `CRON_SECRET` bearer token. Each sweep takes a
-  PostgreSQL advisory lock (`pg_try_advisory_xact_lock`) so two server copies
+- **Escalation:** a 60-second timer plus a sweep on boot, AND an external
+  5-minute caller (see below) that calls `POST /api/admin/sweep` with a
+  `CRON_SECRET` bearer token. Each sweep takes a PostgreSQL advisory lock (`pg_try_advisory_xact_lock`) so two server copies
   cannot double-escalate, and each escalation row is unique per
   `(grievance_id, from_level)`. Breach recording is idempotent at the DB
   level too: the sweep only flips `breached` with a conditional update
@@ -278,33 +277,42 @@ their own company's grievances.
   list the outbox (`GET /api/admin/outbox`) and retry it
   (`POST /api/admin/outbox/retry`).
 
-### Persistent escalation sweep (Render Cron Job)
+### Persistent escalation sweep (external 5-minute caller)
 
-`render.yaml` (repo root) defines **only** the persistent sweep — the web
-service and database already exist in Render and are deliberately NOT
-re-declared (re-declaring them would create duplicates):
+The sweep must keep running even when the web service is asleep (the
+Render free tier spins down after inactivity), so it is driven by an
+external caller every 5 minutes, not only by the in-process timer:
 
-- **Cron job** `rodic-sweep` — runs every 5 minutes
-  (`schedule: "*/5 * * * *"`), executes `node src/cron-sweep.js` from
-  `backend/`, and calls `POST /api/admin/sweep` on the web service.
+- **Live setup:** a scheduled caller (`rodic-sweep-5min`, every 5 min)
+  `POST`s `https://rodic-grievance-redressal.onrender.com/api/admin/sweep`
+  with the `CRON_SECRET` bearer token set on the web service. Verified
+  working: a correct token returns HTTP 200 with the sweep counts; a
+  missing or wrong token returns 401.
+- **In-process fallback:** the web service also runs the sweep on a
+  60-second timer and on boot, so escalations still happen while the
+  service is awake even if the external caller is ever disabled. The
+  sweep is exactly-once either way (advisory lock + unique escalation
+  rows + idempotent breach recording), so both callers can run without
+  duplicating escalations.
 
-Setup after the first deploy (Render dashboard → both services →
-Environment):
+`render.yaml` (repo root) defines a Render Cron Job (`rodic-sweep`,
+`schedule: "*/5 * * * *"` — `backend/src/cron-sweep.js` calling the same
+endpoint) as the *preferred* persistent caller, but **it is not
+provisioned**: Render cron jobs have no free tier, and creating the job
+requires payment information on file, so it was deliberately not created
+for this ₹0 deployment. If a paid Render plan is ever used, provision it
+from the Render dashboard (it deploys from the blueprint the first time)
+with these two environment values:
 
-1. Generate one secret (e.g. `openssl rand -hex 32`) and set it as
-   `CRON_SECRET` on **both** services — the values must match.
-2. Set `API_URL` on the cron job to the web service's public URL
+1. `CRON_SECRET` — the same long random value already set on the web
+   service (e.g. `openssl rand -hex 32`). The values must match.
+2. `API_URL` — the web service's public URL
    (e.g. `https://rodic-grievance-redressal.onrender.com`).
-3. Deploy the cron job from the Render dashboard (it deploys from the
-   blueprint the first time). Its runs appear in the cron job's Logs tab.
 
 The sweep endpoint also accepts a logged-in admin session, so the cron
 secret is only needed for the unattended job. Without the secret the
 script refuses to run (exit 2); a wrong secret gets a 401 (exit 1); a
-successful sweep prints the result and exits 0. The in-process 60-second
-timer + boot sweep are unchanged and act as a fallback if the cron job
-is ever disabled — the sweep is exactly-once either way, so both can run
-without duplicating escalations.
+successful sweep prints the result and exits 0.
 
 ## Data model
 

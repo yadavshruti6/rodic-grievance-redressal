@@ -14,6 +14,13 @@
 # exactly-once claim, so a cron tick racing the in-process timer is
 # harmless.
 #
+# NOTE (1 Dec 2026): Render cron jobs have NO free tier — applying this
+# blueprint or creating the job from the dashboard requires payment
+# information on file, so the job is NOT provisioned on this ₹0
+# deployment. The live persistent sweep is an external 5-minute caller
+# (see README.md) hitting POST /api/admin/sweep with CRON_SECRET.
+# Keep this file as the definition to provision if a paid plan is used.
+#
 # How to enable (two steps, both in the Render dashboard):
 #   1. Web service → Environment → add CRON_SECRET with a long random
 #      value (e.g. `openssl rand -hex 32`).

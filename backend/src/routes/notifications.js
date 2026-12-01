@@ -21,6 +21,7 @@ router.get('/', async (req, res, next) => {
 
 router.post('/:id/read', async (req, res, next) => {
   try {
+    if (!/^\d+$/.test(req.params.id)) return res.status(404).json({ error: 'Notification not found' });
     await pool.query(
       'UPDATE notifications SET is_read = TRUE WHERE id = $1 AND user_id = $2',
       [Number(req.params.id), req.user.id]
