@@ -116,8 +116,8 @@ export default function Login({ onLogin }) {
                 <p className="muted" style={{ margin: '10px 0 2px' }}>{g.label}</p>
                 {g.users.map((u) => (
                   <button key={u.id} type="button" className="demo-user" onClick={() => pickDemo(u)}>
-                    <span><b>{u.name}</b>{' '}·{' '}{roleLabel(u.role)}{' '}·{' '}{u.email}</span>
-                    <span className="muted">{u.company || 'Rodic'}</span>
+                    <span className="demo-main"><b>{u.name}</b>{' '}·{' '}{roleLabel(u.role)}{' '}·{' '}{u.email}</span>
+                    <span className="muted demo-company">{u.company || 'Rodic'}</span>
                   </button>
                 ))}
               </div>

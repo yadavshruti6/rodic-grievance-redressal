@@ -15,9 +15,34 @@ router.use(requireAuth);
  *  - breach rate per officer
  *  - average resolution time in working days
  * Contractors see only their company; officers only their cases; admin all.
+ *
+ * Filters (gap b, closed 1 Dec 2026) — every aggregate above is computed
+ * over the FILTERED set:
+ *  - `officer_id` — grievances currently assigned to that officer (the
+ *    same attribution the breach-rate table uses).
+ *  - `from` / `to` — submitted-date range, YYYY-MM-DD, compared in IST
+ *    (submitted_at is a timestamp; the date is taken in Asia/Kolkata).
+ * The response echoes the applied filters and lists the officers present
+ * in the (role- and date-) scoped set, so the UI can offer the dropdown
+ * without a second request. Invalid values are 400.
  */
 router.get('/', async (req, res, next) => {
   try {
+    const officerId = req.query.officer_id ? Number(req.query.officer_id) : null;
+    if (req.query.officer_id && !Number.isInteger(officerId)) {
+      return res.status(400).json({ error: 'officer_id must be an integer' });
+    }
+    const from = req.query.from || null;
+    const to = req.query.to || null;
+    const isDate = (s) => /^\d{4}-\d{2}-\d{2}$/.test(s)
+      && !Number.isNaN(new Date(`${s}T00:00:00Z`).getTime());
+    if ((from && !isDate(from)) || (to && !isDate(to))) {
+      return res.status(400).json({ error: 'from and to must be YYYY-MM-DD dates' });
+    }
+    if (from && to && from > to) {
+      return res.status(400).json({ error: 'from must not be after to' });
+    }
+
     const params = [];
     let scope = '';
     if (req.user.role === 'contractor') {
@@ -27,15 +52,37 @@ router.get('/', async (req, res, next) => {
       params.push(req.user.id);
       scope = ` AND g.current_officer_id = $${params.length}`;
     }
+    // Date range applies to every role's scoped set. Officer filtering
+    // is layered on top, so the officers list below is computed from
+    // the date-filtered set WITHOUT the officer filter (otherwise the
+    // dropdown would collapse to the one selected officer).
+    let dateScope = '';
+    if (from) { params.push(from); dateScope += ` AND (g.submitted_at AT TIME ZONE 'Asia/Kolkata')::date >= $${params.length}`; }
+    if (to) { params.push(to); dateScope += ` AND (g.submitted_at AT TIME ZONE 'Asia/Kolkata')::date <= $${params.length}`; }
+    const baseScope = scope + dateScope;
+    let fullScope = baseScope;
+    if (officerId) { params.push(officerId); fullScope += ` AND g.current_officer_id = $${params.length}`; }
     const now = await getNow(pool);
     const holidays = await loadHolidays(pool);
     const nowKey = istDateKey(now);
+
+    // Officers present in the scoped set (for the filter dropdown).
+    // The officer parameter is NOT part of this query's params, so it
+    // reuses the first params.length entries (role + date only).
+    const officerParams = params.slice(0, params.length - (officerId ? 1 : 0));
+    const { rows: officers } = await pool.query(
+      `SELECT DISTINCT u.id, u.name FROM grievances g
+        JOIN users u ON u.id = g.current_officer_id
+       WHERE 1=1 ${baseScope} AND g.current_officer_id IS NOT NULL
+       ORDER BY u.name`,
+      officerParams
+    );
 
     const { rows: all } = await pool.query(
       `SELECT g.*, u.name AS current_officer_name
          FROM grievances g
          LEFT JOIN users u ON u.id = g.current_officer_id
-        WHERE 1=1 ${scope}`,
+        WHERE 1=1 ${fullScope}`,
       params
     );
 
@@ -101,6 +148,8 @@ router.get('/', async (req, res, next) => {
     res.json({
       as_of: now.toISOString(),
       test_clock_note: 'All figures use the server clock (test clock if enabled).',
+      filters: { officer_id: officerId, from, to },
+      officers,
       totals: {
         total: all.length,
         open: open.length,

@@ -189,6 +189,13 @@ tr.clickable { cursor: pointer; }
 .bar-fill.red { background: var(--red); }
 .bar-fill.green { background: var(--green); }
 .bar-val { text-align: right; font-weight: 700; font-variant-numeric: tabular-nums; }
+
+/* Chart legend (defect 2, 1 Dec 2026): colour swatches + words, using the
+   same colours as the bars they explain. */
+.legend { display: flex; flex-wrap: wrap; gap: 4px 18px; margin-top: 12px; font-size: 12.5px; color: var(--muted); }
+.legend .swatch { display: inline-block; width: 12px; height: 12px; border-radius: 3px; margin-right: 6px; vertical-align: -1px; }
+.legend .swatch.red { background: var(--red); }
+.legend .swatch.green { background: var(--green); }
 .buckets { display: flex; align-items: flex-end; gap: 14px; height: 150px; padding-top: 8px; }
 .bucket { flex: 1; display: flex; flex-direction: column; align-items: center; gap: 6px; height: 100%; justify-content: flex-end; }
 .bucket .bar { width: 100%; max-width: 64px; background: var(--navy-2); border-radius: 6px 6px 0 0; min-height: 4px; transition: height .4s ease; flex-shrink: 0; /* defect 11: never compress the bar */ }
@@ -201,10 +208,17 @@ tr.clickable { cursor: pointer; }
 .login .card { padding: 28px 30px; box-shadow: var(--shadow-lg); }
 .login h1 { margin: 0 0 2px; font-size: 22px; }
 .demo-user {
-  display: flex; justify-content: space-between; gap: 8px; width: 100%; text-align: left;
+  display: flex; justify-content: space-between; gap: 4px 8px; width: 100%; text-align: left;
   background: #f8fafc; border: 1px solid var(--line); border-radius: 8px; padding: 9px 11px;
   margin: 5px 0; font-size: 13px;
+  /* Defect 8 (1 Dec 2026): on narrow screens the row squeezed the company
+     label (e.g. "Shakti Constructions Pvt Ltd" was cut down). The row now
+     wraps, the name/email part may break anywhere, and the company label
+     never shrinks — it moves to its own line whole instead of truncating. */
+  flex-wrap: wrap;
 }
+.demo-user .demo-main { min-width: 0; overflow-wrap: anywhere; }
+.demo-user .demo-company { flex-shrink: 0; margin-left: auto; white-space: normal; text-align: right; }
 .demo-user:hover { border-color: var(--navy); background: #eef3f8; }
 .demo-user b { font-weight: 700; }
 

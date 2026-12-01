@@ -32,6 +32,7 @@ import { pool } from './db.js';
 import {
   addWorkingDays,
   computeDeadline,
+  formatIST,
   istAtHour,
   istDateKey,
   nextDay,
@@ -455,13 +456,24 @@ async function main() {
     }));
 
     // G7 — Breached at Level 3 (payment delay, Shakti, PKG-1).
-    // Submitted 25 working days ago (29/10/2026 when seeded 30/11/2026);
-    // escalated L1→L2 8 working days ago and L2→L3 3 working days ago,
-    // both at 18:00; the L3 deadline passed 2 working days ago and the
-    // sweep marked it breached the next working morning at 09:00.
+    // Submitted 25 working days ago; escalated L1→L2 13 working days
+    // ago and L2→L3 7 working days ago, both at 18:00; the L3 deadline
+    // passed 2 working days ago and the sweep marked it breached the
+    // next working morning at 09:00.
+    //
+    // ONE AUTHORITATIVE DEADLINE (defect 1, fixed 1 Dec 2026): the L3
+    // deadline the audit trail + notifications quote MUST equal the
+    // grievance row's resolve_deadline. It is derived, not picked twice:
+    //   esc7bDl = 5 working days after the L2→L3 escalation, and the row
+    //   stores exactly esc7bDl. Previously the escalation dates were 8
+    //   and 3 working days back, which made the audit claim 3/12 while
+    //   the row said 27/11 — the detail page contradicted its own audit
+    //   trail. The dates below are chosen so the chain is coherent:
+    //   L1 deadline 7/11 → L1→L2 on 13/11 (L2 deadline 20/11) → L2→L3
+    //   on 21/11 (L3 deadline 27/11) → breached 30/11 09:00.
     const sub7 = subtractWorkingDays(todayKey, 25, holidays);
-    const esc7aKey = subtractWorkingDays(todayKey, 8, holidays);
-    const esc7bKey = subtractWorkingDays(todayKey, 3, holidays);
+    const esc7aKey = subtractWorkingDays(todayKey, 13, holidays);
+    const esc7bKey = subtractWorkingDays(todayKey, 7, holidays);
     const esc7aAt = at(esc7aKey, 18);
     const esc7bAt = at(esc7bKey, 18);
     const esc7aDl = computeDeadline(esc7aKey, 5, holidays);
@@ -478,7 +490,10 @@ async function main() {
       current_officer_id: users['devendra@rodic.demo'],
       submitted_at: at(sub7), sla_start_date: d.slaStart,
       ack_deadline: null, acknowledged_at: at(sub7, 11),
-      resolve_deadline: at(subtractWorkingDays(todayKey, 2, holidays), 18),
+      // Single source of truth: the row's current deadline IS the L3
+      // deadline from the escalation chain (esc7bDl), not a separately
+      // computed date — that is what defect 1 was about.
+      resolve_deadline: esc7bDl,
       original_resolve_deadline: d.resolve,
       ...officerFor('PKG-1'),
       history: [
@@ -495,11 +510,11 @@ async function main() {
           at(sub7)),
         notification([users['rohan@shakti.demo'], users['vikram@rodic.demo'], users['rajesh@rodic.demo']], 'escalated',
           'Grievance GRV-2026-0007 escalated to Level 2',
-          `The deadline passed without action, so the grievance moved from Level 1 to Level 2. New deadline: ${esc7aDl.toISOString()}.`,
+          `The deadline passed without action, so the grievance moved from Level 1 to Level 2. New deadline: ${formatIST(esc7aDl)} IST.`,
           esc7aAt),
         notification([users['rohan@shakti.demo'], users['devendra@rodic.demo'], users['vikram@rodic.demo']], 'escalated',
           'Grievance GRV-2026-0007 escalated to Level 3',
-          `The deadline passed without action, so the grievance moved from Level 2 to Level 3. New deadline: ${esc7bDl.toISOString()}.`,
+          `The deadline passed without action, so the grievance moved from Level 2 to Level 3. New deadline: ${formatIST(esc7bDl)} IST.`,
           esc7bAt),
         notification([users['rohan@shakti.demo'], users['devendra@rodic.demo']], 'breached',
           'Grievance GRV-2026-0007 breached',
@@ -507,11 +522,19 @@ async function main() {
           breach7At),
       ],
     }));
+    // The escalations claim rows mirror the audit trail — including the
+    // level-3 claim for the breach. Without it, the live sweep sees a
+    // breached grievance with no claim row and records the breach a
+    // second time (defect 5: GRV-2026-0007 was breached twice in
+    // production — once by the seed, once by the first sweep after the
+    // 1 Dec re-seed). The sweep's conditional UPDATE is the runtime
+    // guard; this row is the seed-side half of the same rule.
     await client.query(
       `INSERT INTO escalations (grievance_id, from_level, to_level, reason, created_at)
        VALUES ($1, 1, 2, 'Deadline passed without action', $2),
-              ($1, 2, 3, 'Deadline passed without action', $3)`,
-      [g7.id, esc7aAt, esc7bAt]
+              ($1, 2, 3, 'Deadline passed without action', $3),
+              ($1, 3, NULL, 'Deadline passed at final level', $4)`,
+      [g7.id, esc7aAt, esc7bAt, breach7At]
     );
 
     // G8 — Reopened (drawing approval, Shakti, PKG-1).
@@ -519,9 +542,16 @@ async function main() {
     // the contractor disputed it and reopened it 2 working days ago —
     // the live route writes both a 'reopen' audit row and the
     // status_change row, and both are seeded here.
+    //
+    // The reopened deadline follows the LIVE reopen rule (defect 1,
+    // same root cause as G7): a fresh 7-working-day resolve window from
+    // the REOPEN date — not 7 working days from the seed day. Previously
+    // the seed used computeDeadline(todayKey, 7), which put the deadline
+    // 2 working days later than the live route would have.
     const sub8 = subtractWorkingDays(todayKey, 9, holidays);
     const res8At = at(subtractWorkingDays(todayKey, 3, holidays), 16);
     const reopen8At = at(subtractWorkingDays(todayKey, 2, holidays), 11);
+    const reopen8Key = subtractWorkingDays(todayKey, 2, holidays);
     d = initialDeadlines(at(sub8), holidays);
     await insertGrievance(base({
       number: 'GRV-2026-0008', company_id: companyIds['Shakti Constructions Pvt Ltd'],
@@ -531,7 +561,7 @@ async function main() {
       status: 'Under review', reopened_count: 1,
       submitted_at: at(sub8), sla_start_date: d.slaStart,
       ack_deadline: d.ack, acknowledged_at: at(sub8, 12),
-      resolve_deadline: computeDeadline(todayKey, 7, holidays),
+      resolve_deadline: computeDeadline(reopen8Key, 7, holidays),
       original_resolve_deadline: d.resolve,
       ...officerFor('PKG-1'),
       history: [

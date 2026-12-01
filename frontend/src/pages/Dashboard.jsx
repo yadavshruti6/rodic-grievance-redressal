@@ -9,17 +9,35 @@ export default function Dashboard({ user, onOpen, onFilter }) {
   const [refreshing, setRefreshing] = useState(false);
   const hasData = useRef(false);
 
+  // Gap (b): officer + submitted-date-range filters. `applied` is what
+  // the figures on screen reflect; the inputs are drafts until Apply.
+  // The officers list comes from the response (scoped to the viewer),
+  // so no second request is needed for the dropdown.
+  const [officerId, setOfficerId] = useState('');
+  const [from, setFrom] = useState('');
+  const [to, setTo] = useState('');
+  const [applied, setApplied] = useState({ officerId: '', from: '', to: '' });
+  const anyFilter = applied.officerId || applied.from || applied.to;
+
   // Defect 8: previously every navigation remounted this page and refetched
   // /api/dashboard from the slow free-tier backend, showing a full skeleton
   // for ~8–12 s. The response is now cached client-side (60 s) and a
   // refresh keeps the old figures on screen instead of blanking them.
+  // The cache key includes the filter query, so each filter combination
+  // has its own entry; Refresh invalidates the whole /api/dashboard
+  // prefix (see api.js).
   const load = useCallback(async (force = false) => {
     if (force) invalidateCache('/api/dashboard');
     if (!hasData.current) setLoading(true);
     else setRefreshing(true);
     setError('');
     try {
-      const d = await cachedApi('/api/dashboard', 60000);
+      const params = new URLSearchParams();
+      if (applied.officerId) params.set('officer_id', applied.officerId);
+      if (applied.from) params.set('from', applied.from);
+      if (applied.to) params.set('to', applied.to);
+      const qs = params.toString();
+      const d = await cachedApi(qs ? `/api/dashboard?${qs}` : '/api/dashboard', 60000);
       hasData.current = true;
       setData(d);
     } catch (err) {
@@ -28,9 +46,15 @@ export default function Dashboard({ user, onOpen, onFilter }) {
       setLoading(false);
       setRefreshing(false);
     }
-  }, []);
+  }, [applied]);
 
   useEffect(() => { load(); }, [load]);
+
+  const applyFilters = () => setApplied({ officerId, from, to });
+  const clearFilters = () => {
+    setOfficerId(''); setFrom(''); setTo('');
+    setApplied({ officerId: '', from: '', to: '' });
+  };
 
   if (loading && !data) return <Spinner label="Loading dashboard…" />;
   if (error) return <div className="err" role="alert">{error} <button className="btn ghost small" onClick={() => load(true)}>Retry</button></div>;
@@ -65,6 +89,42 @@ export default function Dashboard({ user, onOpen, onFilter }) {
           <p>Welcome back,{' '}{user.name}. Figures as of{' '}{fmtDate(data.as_of)}{' '}(IST).{refreshing ? ' Updating…' : ''}</p>
         </div>
         <button className="btn ghost" onClick={() => load(true)} disabled={refreshing}>↻ Refresh</button>
+      </div>
+
+      {/* Gap (b): officer + submitted-date-range filters. Every figure on
+          this page is computed over the filtered set (see /api/dashboard).
+          Same .filters/.field markup as the grievance list page. */}
+      <div className="card" style={{ marginBottom: 16 }}>
+        <div className="filters">
+          <div className="field">
+            <label htmlFor="f-officer">Officer</label>
+            <select id="f-officer" value={officerId} onChange={(e) => setOfficerId(e.target.value)}>
+              <option value="">All officers</option>
+              {(data.officers || []).map((o) => (
+                <option key={o.id} value={o.id}>{o.name}</option>
+              ))}
+            </select>
+          </div>
+          <div className="field">
+            <label htmlFor="f-from">Submitted from</label>
+            <input id="f-from" type="date" value={from} onChange={(e) => setFrom(e.target.value)} />
+          </div>
+          <div className="field">
+            <label htmlFor="f-to">Submitted to</label>
+            <input id="f-to" type="date" value={to} onChange={(e) => setTo(e.target.value)} />
+          </div>
+          <button className="btn" onClick={applyFilters}>Apply filters</button>
+          {anyFilter && <button className="btn ghost" onClick={clearFilters}>Clear filters</button>}
+        </div>
+        {anyFilter && (
+          <p className="sub" style={{ marginBottom: 0 }}>
+            Showing figures for{' '}
+            {applied.officerId
+              ? `officer ${(data.officers || []).find((o) => String(o.id) === String(applied.officerId))?.name || applied.officerId}`
+              : 'all officers'}
+            {applied.from || applied.to ? `, submitted ${applied.from || '…'} → ${applied.to || '…'}` : ''}.
+          </p>
+        )}
       </div>
 
       <div className="grid" style={{ marginBottom: 16 }}>
@@ -120,6 +180,13 @@ export default function Dashboard({ user, onOpen, onFilter }) {
           <h2>Breach rate per officer</h2>
           <p className="sub">{data.breach_rate_definition || 'Breached ÷ handled, in percent. Green means a clean record — officers at 0% show a short green segment, not an empty track.'}</p>
           <BarList items={breachItems} />
+          {/* Defect 2 (1 Dec 2026): the bars had no visible legend — the
+              red/green meaning was only implied by the paragraph above.
+              The legend below states it with the same colours as the bars. */}
+          <div className="legend" aria-label="Breach rate legend">
+            <span><i className="swatch red" aria-hidden="true" />Red — breached % (officers with at least one breach)</span>
+            <span><i className="swatch green" aria-hidden="true" />Green — 0%, clean record, no breaches</span>
+          </div>
         </div>
       </div>
 

@@ -151,9 +151,25 @@ export function computeSlaStart(submittedAt, holidays = new Set()) {
 /**
  * Deadline timestamp (18:00 IST) that is `n` working days after the SLA
  * start date.
+ * VARIANT-DEPENDENT (variant B) — inactive until Rodic confirms A/B/C/D:
+ * if variant B is ever activated (see backend/src/variants.js), SLA is
+ * counted in working hours (09:30–18:00) instead of working days, and
+ * this function gains a working-hours mode behind the slaMode() flag.
+ * Until then the app always counts working days, as specified.
  */
 export function computeDeadline(slaStartKey, n, holidays = new Set()) {
   return istAtHour(addWorkingDays(slaStartKey, n, holidays), 18);
+}
+
+/** Human-readable IST timestamp for user-facing text, e.g. '27/11/2026, 6:00:00 pm'.
+ * Raw ISO strings (2026-12-03T12:30:00.000Z) must never reach a user —
+ * every notification body and audit value shown on screen goes through
+ * this (or the frontend fmtDate/fmtValue) instead of toISOString(). */
+export function formatIST(value) {
+  if (!value) return '—';
+  const d = new Date(value);
+  if (Number.isNaN(d.getTime())) return String(value);
+  return d.toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' });
 }
 
 /** Load holiday keys from the DB into a Set.

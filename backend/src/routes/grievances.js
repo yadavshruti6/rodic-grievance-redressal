@@ -1,4 +1,5 @@
 import express from 'express';
+import crypto from 'node:crypto';
 import multer from 'multer';
 import path from 'node:path';
 import fs from 'node:fs';
@@ -6,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { pool, withTx } from '../db.js';
 import { getNow } from '../clock.js';
 import { requireAuth, publicUser } from '../auth.js';
+import { notify } from '../services/notifications.js';
 import { findDuplicates, DUPLICATE_WINDOW_DAYS } from '../services/duplicates.js';
 import {
   AUTO_CLOSE_DAYS,
@@ -16,7 +18,10 @@ import {
   initialDeadlines,
   shiftDeadline,
 } from '../services/sla.js';
+import { initialLevelFor, reopenPolicy } from '../variants.js';
 import {
+  computeDeadline,
+  formatIST,
   istDateKey,
   loadHolidays,
   toKey,
@@ -42,24 +47,15 @@ async function nextNumber(client, submittedAt) {
   return `GRV-${year}-${String(rows[0].n).padStart(4, '0')}`;
 }
 
+/** Notify helper lives in services/notifications.js (gap c): it takes an
+ * idempotency key, so a retried call with the same key cannot
+ * double-notify. See the status route for the `Idempotency-Key` header. */
 async function audit(client, grievanceId, actorId, action, field, oldValue, newValue) {
   await client.query(
     `INSERT INTO audit_log (grievance_id, actor_id, action, field, old_value, new_value)
      VALUES ($1, $2, $3, $4, $5, $6)`,
     [grievanceId, actorId, action, field, oldValue ?? null, newValue ?? null]
   );
-}
-
-async function notify(client, userIds, grievanceId, kind, title, body) {
-  for (const userId of [...new Set(userIds.filter(Boolean))]) {
-    for (const channel of ['in_app', 'email']) {
-      await client.query(
-        `INSERT INTO notifications (user_id, grievance_id, kind, channel, title, body)
-         VALUES ($1, $2, $3, $4, $5, $6)`,
-        [userId, grievanceId, kind, channel, title, body]
-      );
-    }
-  }
 }
 
 /** Scope filter for list/detail: contractors see only their company. */
@@ -96,10 +92,38 @@ function visibleNotes(notes, viewer) {
  * (see the notes route); officers/admins still see the full trail. */
 function visibleAudit(rows, viewer) {
   if (viewer.role !== 'contractor') return rows;
-  return rows.filter(
-    (a) => !(a.action === 'note_added' && a.field && a.field.toLowerCase().includes('internal'))
-  );
+  return rows
+    .filter(
+      (a) => !(a.action === 'note_added' && a.field && a.field.toLowerCase().includes('internal'))
+    )
+    // Defect 7 (1 Dec 2026): internal DB column names (resolve_deadline,
+    // breached, level, …) used to reach the contractor's screen AND the
+    // API response verbatim. Contractors now get friendly labels, and
+    // true/false becomes Yes/No — mapped here, server-side, so no client
+    // can ever see the raw names.
+    .map((a) => {
+      const label = CONTRACTOR_FIELD_LABELS[a.field] || a.field;
+      const bool = (v) => (v === 'true' ? 'Yes' : v === 'false' ? 'No' : v);
+      return {
+        ...a,
+        field: label,
+        old_value: a.field === 'breached' ? bool(a.old_value) : a.old_value,
+        new_value: a.field === 'breached' ? bool(a.new_value) : a.new_value,
+      };
+    });
 }
+
+/** Friendly labels for audit fields shown to contractors. */
+const CONTRACTOR_FIELD_LABELS = {
+  status: 'Status',
+  level: 'Escalation level',
+  resolve_deadline: 'Resolve deadline',
+  ack_deadline: 'Acknowledge deadline',
+  breached: 'SLA breach',
+  total_paused_working_days: 'Paused working days',
+  note: 'Note',
+  'internal note': 'Note',
+};
 function visibleAttachments(atts, viewer) {
   if (viewer.role === 'contractor') return atts.filter((a) => !a.is_internal);
   return atts;
@@ -288,6 +312,15 @@ router.post('/', requireAuth, async (req, res, next) => {
         }) && null;
       }
       const { slaStart, ack, resolve } = initialDeadlines(now, holidays);
+      // VARIANT-DEPENDENT (variant A) — inactive until Rodic confirms
+      // A/B/C/D: a grievance over Rs 25 lakh starts at Level 2.
+      // initialLevelFor() returns 1 unless variant A is active, so the
+      // core path below is unchanged: level 1, L1 officer, ack deadline.
+      const startLevel = initialLevelFor(amount_involved);
+      const startOfficerId = startLevel === 2
+        ? (rule.level2_officer_id || rule.level1_officer_id)
+        : rule.level1_officer_id;
+      const ackDeadline = startLevel === 2 ? null : ack;
       const number = await nextNumber(client, now);
       const { rows: [g] } = await client.query(
         `INSERT INTO grievances
@@ -296,19 +329,23 @@ router.post('/', requireAuth, async (req, res, next) => {
             level1_officer_id, level2_officer_id, level3_officer_id, current_officer_id,
             submitted_at, sla_start_date, ack_deadline, resolve_deadline,
             original_resolve_deadline, linked_grievance_id)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'Submitted',1,
-                 $10,$11,$12,$10,$13,$14,$15,$16,$16,$17)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'Submitted',$18,
+                 $10,$11,$12,$19,$13,$14,$15,$16,$16,$17)
          RETURNING *`,
         [number, req.user.company_id, req.user.id, package_id, category, subject,
          description, amount_involved || null, related_reference || null,
          rule.level1_officer_id, rule.level2_officer_id, rule.level3_officer_id,
-         now, slaStart, ack, resolve, link_to || null]
+         now, slaStart, ackDeadline, resolve, link_to || null,
+         startLevel, startOfficerId]
       );
       await audit(client, g.id, req.user.id, 'create', 'status', null, 'Submitted');
       // Defect 3: previously only the L1 officer was notified. Admins
-      // are notified of every new grievance as well.
-      await notify(client, [rule.level1_officer_id, ...(await adminIds(client))], g.id, 'created',
-        `New grievance ${number}`, `${subject} — acknowledge within 2 working days.`);
+      // are notified of every new grievance as well. Key is deterministic
+      // (gap c): a grievance is created once, so a replayed create can
+      // never double-notify.
+      await notify(client, [startOfficerId, ...(await adminIds(client))], g.id, 'created',
+        `New grievance ${number}`, `${subject} — acknowledge within 2 working days.`,
+        `created:${g.id}`);
       return { grievance: g, duplicates };
     });
     if (!created) return; // error response already sent inside tx
@@ -321,6 +358,73 @@ router.post('/', requireAuth, async (req, res, next) => {
         ? { message: 'A similar grievance was raised recently.', matches: created.duplicates }
         : null,
     });
+  } catch (err) { next(err); }
+});
+
+// ------------------------------------------------------------ Excel register export (stretch, 1 Dec 2026)
+// GET /api/grievances/export.xlsx — the grievance register as a real .xlsx
+// file. Same scoping as the list (contractors: own company only; officers:
+// cases they handle; admin: everything). PUBLIC fields only — internal
+// notes and attachments are never columns here and are never read for
+// this export, so they cannot leak through it.
+// NOTE: defined BEFORE the /:id route — Express matches in order, and
+// /:id would otherwise swallow "export.xlsx" as an id.
+router.get('/export.xlsx', requireAuth, async (req, res, next) => {
+  try {
+    const params = [];
+    const where = 'WHERE 1=1' + scopeClause(req.user, params);
+    const { rows } = await pool.query(
+      `SELECT g.number, g.status, g.level, g.category, g.subject,
+              g.amount_involved, p.code AS package_code, c.name AS company_name,
+              o.name AS current_officer_name, g.submitted_at, g.sla_start_date,
+              g.ack_deadline, g.resolve_deadline, g.original_resolve_deadline,
+              g.breached, g.total_paused_working_days, g.satisfaction_rating
+         FROM grievances g
+         JOIN packages p ON p.id = g.package_id
+         JOIN companies c ON c.id = g.company_id
+         LEFT JOIN users o ON o.id = g.current_officer_id
+        ${where}
+        ORDER BY g.id`,
+      params
+    );
+    const ExcelJS = (await import('exceljs')).default;
+    const wb = new ExcelJS.Workbook();
+    wb.creator = 'Rodic Grievance Redressal Portal';
+    const ws = wb.addWorksheet('Grievance register');
+    ws.columns = [
+      { header: 'Grievance no.', key: 'number', width: 16 },
+      { header: 'Status', key: 'status', width: 18 },
+      { header: 'Level', key: 'level', width: 7 },
+      { header: 'Package', key: 'package_code', width: 10 },
+      { header: 'Category', key: 'category', width: 22 },
+      { header: 'Subject', key: 'subject', width: 46 },
+      { header: 'Company', key: 'company_name', width: 26 },
+      { header: 'Current officer', key: 'current_officer_name', width: 20 },
+      { header: 'Amount involved (Rs)', key: 'amount_involved', width: 19 },
+      { header: 'Submitted (IST)', key: 'submitted_at', width: 22 },
+      { header: 'SLA start', key: 'sla_start_date', width: 12 },
+      { header: 'Ack deadline (IST)', key: 'ack_deadline', width: 22 },
+      { header: 'Resolve deadline (IST)', key: 'resolve_deadline', width: 22 },
+      { header: 'Original resolve deadline (IST)', key: 'original_resolve_deadline', width: 26 },
+      { header: 'Breached', key: 'breached', width: 10 },
+      { header: 'Paused working days', key: 'total_paused_working_days', width: 19 },
+      { header: 'Satisfaction (1-5)', key: 'satisfaction_rating', width: 17 },
+    ];
+    for (const r of rows) {
+      ws.addRow({
+        ...r,
+        submitted_at: r.submitted_at ? formatIST(r.submitted_at) : '',
+        ack_deadline: r.ack_deadline ? formatIST(r.ack_deadline) : '',
+        resolve_deadline: r.resolve_deadline ? formatIST(r.resolve_deadline) : '',
+        original_resolve_deadline: r.original_resolve_deadline ? formatIST(r.original_resolve_deadline) : '',
+        breached: r.breached ? 'Yes' : 'No',
+      });
+    }
+    ws.getRow(1).font = { bold: true };
+    res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+    res.setHeader('Content-Disposition', 'attachment; filename="grievance-register.xlsx"');
+    await wb.xlsx.write(res);
+    res.end();
   } catch (err) { next(err); }
 });
 
@@ -359,11 +463,68 @@ router.get('/:id', requireAuth, async (req, res, next) => {
   } catch (err) { next(err); }
 });
 
+// ------------------------------------------------------------ PDF acknowledgement letter (stretch, 1 Dec 2026)
+// GET /api/grievances/:id/acknowledgement.pdf — a one-page letter the
+// contractor can download as proof the grievance was registered: grievance
+// number, dates, package/category, current status and officer. PUBLIC
+// fields only — no internal notes, no attachments, no internal deadlines.
+// `compress: false` keeps the text findable in the file (and testable).
+router.get('/:id/acknowledgement.pdf', requireAuth, async (req, res, next) => {
+  try {
+    const params = [Number(req.params.id)];
+    const where = scopeClause(req.user, params);
+    const { rows } = await pool.query(
+      `SELECT g.*, p.code AS package_code, p.name AS package_name,
+              c.name AS company_name, u.name AS raised_by_name,
+              o.name AS current_officer_name
+         FROM grievances g
+         JOIN packages p ON p.id = g.package_id
+         JOIN companies c ON c.id = g.company_id
+         JOIN users u ON u.id = g.raised_by_id
+         LEFT JOIN users o ON o.id = g.current_officer_id
+        WHERE g.id = $1 ${where}`,
+      params
+    );
+    const g = rows[0];
+    if (!g) return res.status(404).json({ error: 'Grievance not found' });
+    const PDFDocument = (await import('pdfkit')).default;
+    const doc = new PDFDocument({ compress: false, margin: 56 });
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Disposition', `attachment; filename="${g.number}-acknowledgement.pdf"`);
+    doc.pipe(res);
+    doc.fontSize(16).fillColor('#0f2a44').text('Rodic Consultants', { align: 'left' });
+    doc.fontSize(11).fillColor('#555555').text('Contractor Grievance Redressal Portal');
+    doc.moveDown();
+    doc.fontSize(14).fillColor('#0f2a44').text('Acknowledgement of Grievance');
+    doc.moveDown(0.5);
+    doc.fontSize(11).fillColor('#000000');
+    const line = (label, value) => doc.text(`${label}: `, { continued: true }).font('Helvetica-Bold').text(String(value ?? '—')).font('Helvetica');
+    line('Grievance number', g.number);
+    line('Raised by', `${g.raised_by_name} (${g.company_name})`);
+    line('Package', `${g.package_code} — ${g.package_name}`);
+    line('Category', g.category);
+    line('Subject', g.subject);
+    line('Submitted (IST)', formatIST(g.submitted_at));
+    line('SLA start date', toKey(g.sla_start_date));
+    line('Acknowledge by (IST)', g.ack_deadline ? formatIST(g.ack_deadline) : '—');
+    line('Resolve by (IST)', formatIST(g.resolve_deadline));
+    line('Current status', `${g.status} (Level ${g.level})`);
+    line('Current officer', g.current_officer_name || '—');
+    doc.moveDown();
+    doc.fontSize(10).fillColor('#555555').text(
+      'This letter acknowledges receipt of the grievance above. Deadlines are counted in working days (IST) ' +
+      'as per the Rodic grievance redressal process. Please quote the grievance number in all correspondence.'
+    );
+    doc.end();
+  } catch (err) { next(err); }
+});
+
 // ------------------------------------------------------------ status transitions
 router.post('/:id/status', requireAuth, async (req, res, next) => {
   try {
     const { to, reply, reason } = req.body;
     if (!to) return res.status(400).json({ error: 'Target status `to` is required' });
+    let replayed = false; // set when an Idempotency-Key replay is served
     const updated = await withTx(async (client) => {
       const now = await getNow(client);
       const holidays = await loadHolidays(client);
@@ -380,6 +541,39 @@ router.post('/:id/status', requireAuth, async (req, res, next) => {
       if (req.user.role !== 'contractor' && req.user.role !== 'admin'
           && g.current_officer_id !== req.user.id) {
         res.status(403).json({ error: 'This grievance is not assigned to you' }); return null;
+      }
+      // Gap (c): request-level idempotency. A client that retries a
+      // status change sends the same `Idempotency-Key` header; if this
+      // exact transition was already applied under that key, return the
+      // current grievance WITHOUT re-executing it (no new audit row, no
+      // new notifications). Without a header each request gets a fresh
+      // random key, so a repeated transition still notifies — correct,
+      // the same transition can legitimately happen twice over a
+      // grievance's life. The check runs BEFORE canTransition: after a
+      // successful first attempt the status is already `to`, so a
+      // replay would otherwise be rejected as an invalid transition.
+      const idemHeader = typeof req.headers['idempotency-key'] === 'string'
+        ? req.headers['idempotency-key'].trim().slice(0, 128) : '';
+      const idemKey = idemHeader
+        ? `status:${g.id}:${g.status}:${to}:${idemHeader}`
+        : `status:${g.id}:${g.status}:${to}:${crypto.randomUUID()}`;
+      if (idemHeader) {
+        // Match ANY `from`: a replay arrives after the first attempt
+        // already moved the status to `to`, so the key built from the
+        // CURRENT status would never match the stored one. The key's
+        // `from` segment is informational; the match is on
+        // grievance + target + header. (LIKE wildcards in `to`/header
+        // are escaped — both come from the request.)
+        const esc = (s) => String(s).replace(/\\/g, '\\\\').replace(/%/g, '\\%').replace(/_/g, '\\_');
+        const { rows: seen } = await client.query(
+          `SELECT 1 FROM notifications
+            WHERE idempotency_key LIKE $1 ESCAPE '\\' LIMIT 1`,
+          [`${esc(`status:${g.id}`)}:%:${esc(to)}:${esc(idemHeader)}:%`]
+        );
+        if (seen.length) {
+          replayed = true;
+          return loadGrievance(client, g.id);
+        }
       }
       if (!canTransition(g.status, to, req.user.role)) {
         res.status(400).json({
@@ -434,13 +628,29 @@ router.post('/:id/status', requireAuth, async (req, res, next) => {
           });
           return null;
         }
-        sets.push('resolved_at = NULL', 'resolved_reply = NULL',
-          'reopened_count = reopened_count + 1',
-          `resolve_deadline = $${p++}`);
-        // Fresh 7-working-day resolve window from the reopen date.
-        const { resolve } = initialDeadlines(now, holidays);
-        params.push(resolve);
-        await audit(client, g.id, req.user.id, 'reopen', 'status', 'Resolved', 'Under review');
+        // VARIANT-DEPENDENT (variant C) — inactive until Rodic confirms
+        // A/B/C/D: a second dispute goes straight to Level 3 with a
+        // 3-working-day deadline instead of reopening. reopenPolicy()
+        // returns the core behaviour unless variant C is active and this
+        // grievance has already been reopened once.
+        const policy = reopenPolicy(g);
+        if (policy.redirectToLevel3) {
+          sets.push('resolved_at = NULL', 'resolved_reply = NULL',
+            'reopened_count = reopened_count + 1',
+            'level = 3', `current_officer_id = $${p++}`, `resolve_deadline = $${p++}`);
+          params.push(g.level3_officer_id,
+            computeDeadline(istDateKey(now), policy.deadlineDays, holidays));
+          await audit(client, g.id, req.user.id, 'reopen', 'status', 'Resolved', 'Under review');
+          await audit(client, g.id, req.user.id, 'reopen', 'level', String(g.level), '3');
+        } else {
+          sets.push('resolved_at = NULL', 'resolved_reply = NULL',
+            'reopened_count = reopened_count + 1',
+            `resolve_deadline = $${p++}`);
+          // Fresh 7-working-day resolve window from the reopen date.
+          const { resolve } = initialDeadlines(now, holidays);
+          params.push(resolve);
+          await audit(client, g.id, req.user.id, 'reopen', 'status', 'Resolved', 'Under review');
+        }
       }
 
       await client.query(
@@ -456,18 +666,67 @@ router.post('/:id/status', requireAuth, async (req, res, next) => {
       await notify(client, [...recipients, ...(await adminIds(client))], g.id, 'status_change',
         `Grievance ${g.number}: ${from} → ${to}`,
         `${req.user.name} moved ${g.number} from ${from} to ${to}.` +
-        (reason ? ` Reason: ${reason}` : '') + (reply ? ` Reply: ${reply}` : ''));
+        (reason ? ` Reason: ${reason}` : '') + (reply ? ` Reply: ${reply}` : ''),
+        idemKey);
       const fresh = await loadGrievance(client, g.id);
       return fresh;
     });
     if (!updated) return;
     const now = await getNow(pool);
     const holidays = await loadHolidays(pool);
-    res.json(serialize(updated, req.user, now, holidays));
+    res.json({
+      ...serialize(updated, req.user, now, holidays),
+      ...(replayed ? { duplicate: true } : {}),
+    });
   } catch (err) { next(err); }
 });
 
 // ------------------------------------------------------------ notes
+// ------------------------------------------------------------ satisfaction rating (stretch, 1 Dec 2026)
+// POST /api/grievances/:id/satisfaction — the contractor who raised the
+// grievance rates it once it is Closed: 1–5 stars + an optional comment
+// (max 500 chars). One rating only; the rating is the contractor's own
+// feedback, so it is visible to all roles in the detail payload.
+router.post('/:id/satisfaction', requireAuth, async (req, res, next) => {
+  try {
+    const { rating, comment } = req.body || {};
+    if (!Number.isInteger(rating) || rating < 1 || rating > 5) {
+      return res.status(400).json({ error: 'rating must be an integer from 1 to 5' });
+    }
+    if (comment !== undefined && comment !== null && (typeof comment !== 'string' || comment.length > 500)) {
+      return res.status(400).json({ error: 'comment must be at most 500 characters' });
+    }
+    const updated = await withTx(async (client) => {
+      const { rows } = await client.query('SELECT * FROM grievances WHERE id = $1', [Number(req.params.id)]);
+      const g = rows[0];
+      if (!g) { res.status(404).json({ error: 'Grievance not found' }); return null; }
+      if (req.user.role !== 'contractor' || g.raised_by_id !== req.user.id) {
+        res.status(403).json({ error: 'Only the contractor who raised this grievance can rate it' });
+        return null;
+      }
+      if (g.status !== 'Closed') {
+        res.status(400).json({ error: 'Satisfaction can only be rated once a grievance is Closed' });
+        return null;
+      }
+      if (g.satisfaction_rating !== null && g.satisfaction_rating !== undefined) {
+        res.status(409).json({ error: 'This grievance has already been rated' });
+        return null;
+      }
+      const now = await getNow(client);
+      const { rows: [u] } = await client.query(
+        `UPDATE grievances
+            SET satisfaction_rating = $2, satisfaction_comment = $3, satisfaction_rated_at = $4
+          WHERE id = $1 RETURNING *`,
+        [g.id, rating, comment || null, now]
+      );
+      await audit(client, g.id, req.user.id, 'satisfaction', 'satisfaction_rating', null, String(rating));
+      return u;
+    });
+    if (!updated) return;
+    res.json(updated);
+  } catch (err) { next(err); }
+});
+
 router.post('/:id/notes', requireAuth, async (req, res, next) => {
   try {
     const { body, is_internal } = req.body;

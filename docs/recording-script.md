@@ -50,7 +50,7 @@ Total target: ~4 minutes.
 
 ## 3:40–4:00 — Wrap
 - Show the repo/README and the test run (`npm test` — 27 passing).
-- *Say:* "React, Node.js and PostgreSQL, 27 automated tests, and the four
+- *Say:* "React, Node.js and PostgreSQL, 45 automated tests, and the four
   Day-0 variants documented as extension points. Thank you."
 
 ## Recording tips

@@ -187,7 +187,7 @@ sign-in screen to fill it in.
 | Officer L3 | Devendra Prasad | `devendra@rodic.demo` |
 | Contractor | Rohan Shakti (Shakti Constructions) | `rohan@shakti.demo` |
 | Contractor | Kavita Narmada (Narmada Infra) | `kavita@narmada.demo` |
-| Contractor | Imran Vindhya (Vindhya Builders) | `imran@vindhya.demo` |
+| Contractor | Imran Vindhya (Vindhya Roadways LLP) | `imran@vindhya.demo` |
 
 > Change these passwords before any real use. The demo-user list endpoint
 > (`GET /api/auth/demo-users`) returns 404 in production.
@@ -244,16 +244,67 @@ their own company's grievances.
   is Mon–Sat except Sundays, 2nd + 4th Saturdays, and rows in the `holidays`
   table. `addWorkingDays`/`workingDaysBetween` are pure functions and are
   unit-tested.
-- **Escalation:** a 60-second timer plus a sweep on boot. Each sweep takes a
+- **Escalation:** a 60-second timer plus a sweep on boot, AND a persistent
+  Render Cron Job (`rodic-sweep`, every 5 min — see below) that calls
+  `POST /api/admin/sweep` with a `CRON_SECRET` bearer token. Each sweep takes a
   PostgreSQL advisory lock (`pg_try_advisory_xact_lock`) so two server copies
   cannot double-escalate, and each escalation row is unique per
-  `(grievance_id, from_level)`.
+  `(grievance_id, from_level)`. Breach recording is idempotent at the DB
+  level too: the sweep only flips `breached` with a conditional update
+  (`WHERE breached = FALSE`), and partial unique indexes
+  (`idx_audit_breach_once`, `idx_notifications_breached_once`) make a
+  second breach record impossible even for a code path that bypasses the
+  sweep. The in-process timer is kept as a fallback; durability comes from
+  DB state (claims + advisory lock), so a restart re-runs the sweep without
+  duplicating.
+- **Test clock:** admin-only. The endpoint returns `server_now` and
+  `effective_now` in its JSON body (the old HTTP `Date`-header source is
+  unreadable cross-origin). In production the test clock is ignored by
+  design — `effective_now` is always real time there.
+- **Variants:** `backend/src/variants.js` holds the single
+  `RODIC_VARIANT` switch (default `null` = core rules). No variant is
+  active; see the Variants section below.
 - **Privacy by construction:** the API strips internal notes/attachments from
   every response to a contractor, and the download route re-checks ownership
   and internal flags. Uploaded files are **not** served statically.
 - **Notifications:** every status change and escalation inserts both an
   `in_app` row (shown in the UI) and an `email` row (the outbox — recorded,
-  never sent).
+  never sent, because no real email provider is configured). Email rows are
+  retried with bounded backoff (`processOutbox()`: 1/5/15/60/360 min, max 5
+  attempts, then `failed`) and `notify()` is idempotent: a duplicate
+  idempotency key inserts nothing, and the status route accepts an
+  `Idempotency-Key` header so a retried request returns the current
+  grievance with `duplicate: true` instead of notifying twice. Admins can
+  list the outbox (`GET /api/admin/outbox`) and retry it
+  (`POST /api/admin/outbox/retry`).
+
+### Persistent escalation sweep (Render Cron Job)
+
+`render.yaml` (repo root) defines **only** the persistent sweep — the web
+service and database already exist in Render and are deliberately NOT
+re-declared (re-declaring them would create duplicates):
+
+- **Cron job** `rodic-sweep` — runs every 5 minutes
+  (`schedule: "*/5 * * * *"`), executes `node src/cron-sweep.js` from
+  `backend/`, and calls `POST /api/admin/sweep` on the web service.
+
+Setup after the first deploy (Render dashboard → both services →
+Environment):
+
+1. Generate one secret (e.g. `openssl rand -hex 32`) and set it as
+   `CRON_SECRET` on **both** services — the values must match.
+2. Set `API_URL` on the cron job to the web service's public URL
+   (e.g. `https://rodic-grievance-redressal.onrender.com`).
+3. Deploy the cron job from the Render dashboard (it deploys from the
+   blueprint the first time). Its runs appear in the cron job's Logs tab.
+
+The sweep endpoint also accepts a logged-in admin session, so the cron
+secret is only needed for the unattended job. Without the secret the
+script refuses to run (exit 2); a wrong secret gets a 401 (exit 1); a
+successful sweep prints the result and exits 0. The in-process 60-second
+timer + boot sweep are unchanged and act as a fallback if the cron job
+is ever disabled — the sweep is exactly-once either way, so both can run
+without duplicating escalations.
 
 ## Data model
 
@@ -275,18 +326,41 @@ npm test
 ```
 
 ```
-ℹ pass 27
+ℹ pass 65
 ℹ fail 0
 ```
 
 - `tests/workingDays.test.js` — after-18:00 rollover, Sundays, 2nd/4th
   Saturdays, DB holidays, pause shifting.
+- `tests/duplicates.test.js` — subject similarity (exact, re-worded,
+  unrelated), 30-day window.
+- `tests/variants.test.js` — all four variants inactive by default;
+  A (Rs 25 lakh threshold), B (working-hours mode flag), C (second
+  dispute → Level 3, 3-day deadline), D (leave alternate resolution).
 - `tests/escalation.test.js` — deadline expiry escalates exactly once,
-  survives a restart (re-run), L1→L2→L3→Breached chain.
+  survives a restart (re-run), L1→L2→L3→Breached chain; repeated and
+  concurrent sweeps never duplicate.
 - `tests/api.test.js` — full HTTP flow: create → acknowledge → pause →
   resume (deadline shifts exactly the paused working days) → resolve →
   close; contractor visibility (internal note/attachment invisible in
-  payloads, direct download 403, officer download 200); duplicate warning.
+  payloads, direct download 403, officer download 200); duplicate warning;
+  contractor audit shows friendly labels only; test-clock endpoint
+  returns real server time in the body; variant A and C behaviour when
+  activated (and reset to inactive afterwards); Excel register export
+  (public fields only), PDF acknowledgement letter, and the one-time
+  contractor satisfaction rating on a Closed grievance.
+- `tests/outbox.test.js` — `notify()` idempotency (same key twice inserts
+  once, different key inserts again, no key inserts plainly);
+  `processOutbox()` retry (success → sent; failure → attempt counted,
+  stays pending with a backoff; 5th failure → failed; no provider →
+  rows left untouched); sweep-endpoint auth (401 without/wrong
+  `CRON_SECRET`, 200 with it, admin session still works, non-admin
+  rejected); admin outbox list/retry endpoints; status-route
+  `Idempotency-Key` replay (same key returns the current grievance with
+  `duplicate: true`, no second notification set).
+- `tests/dashboard.test.js` — officer filter narrows every aggregate;
+  submitted-date-range filter (IST dates); officer + date combined;
+  400 on invalid values; contractor scoping still applies under filters.
 
 Verified numbers (live run, 30 Nov 2026): raise Fri 2026-12-04 17:00 IST
 (2026-12-07 Mon is a seeded holiday) → SLA start Fri 2026-12-04, ack
@@ -309,22 +383,66 @@ See [`docs/recording-script.md`](docs/recording-script.md). In short:
    a notification.
 5. Dashboard → ageing buckets, breach rate per officer, avg resolution time.
 
-## Variants A–D (assigned by Rodic later)
+## Variants A–D (UNCONFIRMED — configurable, inactive)
 
-The assignment notes four variants that Rodic assigns on Day 0. None is
-assumed here — each is documented as an extension point:
+The assignment PDF lists four variants and says "Rodic assigns you one"
+— but **no variant has been assigned**: no email from Rodic, no
+allocation in any project document. **No variant behaviour is
+implemented.** Instead, all four are built as a single configurable
+switch so any one of them can be turned on later without restructuring:
 
-- **A — Multi-package grievances:** allow `package_id` to become a
-  grievance–package link table; routing picks the officer of the *primary*
-  package; dashboard groups by package.
-- **B — Auto-escalation to the Project Director on breach:** add a
-  `level4_officer_id` to routing rules and extend the escalation chain.
-- **C — Contractor self-service status tracking via OTP:** add an
-  OTP-based public status page (`/track/:number`) that shows only public
-  fields — reuse the contractor serializer.
-- **D — Bulk import of legacy grievances:** add an admin CSV import that
-  replays `initialDeadlines` per row and preserves original submission
-  dates; duplicates are detected by the same 30-day rule.
+- **A — Amount over Rs 25 lakh skips Level 1, starts at Level 2.**
+- **B — SLA counted in working hours (09:30–18:00) instead of working days.**
+- **C — Contractor can reopen only once; a second dispute goes straight to Level 3 with a 3-working-day deadline.**
+- **D — Officer leave table with named alternates; history shows both names.**
+
+How it is wired (`backend/src/variants.js`, `RODIC_VARIANT` env var,
+default `null` = core rules):
+
+- `initialLevelFor(amount)` — used by the grievance-create route; returns
+  2 for amounts over Rs 25 lakh only when variant A is active.
+- `slaMode()` — returns `'working-hours'` only when variant B is active;
+  the working-hours engine is **not** implemented — when B is confirmed,
+  `computeDeadline` in `workingDays.js` gains a working-hours mode behind
+  this flag. Until then the app always counts working days.
+- `reopenPolicy(grievance)` — used by the reopen branch; redirects a
+  second dispute to Level 3 with a 3-working-day deadline only when
+  variant C is active.
+- `resolveOfficer(rosteredId)` — returns the rostered officer unchanged
+  today; when variant D is confirmed, a `leave` table
+  (`officer_id`, `alternate_id`, `from_date`, `to_date`) is added and this
+  helper resolves the alternate — the grievance stores both ids so the
+  audit trail can show both names.
+
+Every variant-dependent code path is marked
+`VARIANT-DEPENDENT — inactive until Rodic confirms A/B/C/D` in code
+comments. Activation is one env var (`RODIC_VARIANT=A|B|C|D`); the
+variant hooks are covered by `tests/variants.test.js` (DB-free) and by
+API tests that activate A and C temporarily and reset to `null`.
+
+> The README previously described variants A–D incorrectly (multi-package
+> grievances, auto-escalation to the Project Director, OTP tracking, CSV
+> import). Those descriptions did **not** match the assignment PDF and
+> have been removed — the PDF is authoritative.
+
+## Stretch features (1 Dec 2026)
+
+Built after the core + panel tests, all covered by `tests/api.test.js`:
+
+- **PDF acknowledgement letter** — `GET /api/grievances/:id/acknowledgement.pdf`
+  (also a button on the detail page): one-page letter with the grievance
+  number, dates, package/category, status and current officer. Public
+  fields only — no internal notes or attachments.
+- **Contractor satisfaction rating at closure** — `POST
+  /api/grievances/:id/satisfaction`: the raising contractor rates a Closed
+  grievance once, 1–5 stars + an optional comment (stored on the grievance
+  row, shown on the detail page). Out-of-range ratings (400), second
+  ratings (409) and non-raisers (403) are rejected.
+- **Excel grievance register export** — `GET /api/grievances/export.xlsx`
+  (also an "Export register (.xlsx)" button on the list page for
+  officers/admins): a real `.xlsx` (exceljs) with the register columns,
+  same scoping as the list. Internal notes and attachments are never
+  columns — the export never reads them.
 
 ## Assumptions
 
@@ -345,13 +463,14 @@ assumed here — each is documented as an extension point:
 ```
 rodic-case-study/
 ├── README.md                  # this file
+├── render.yaml                # Render Cron Job for the persistent sweep
 ├── docker-compose.yml         # db + api + web (one command)
 ├── backend/                   # Node.js/Express + PostgreSQL
 │   ├── schema.sql             # full DDL incl. append-only audit trigger
 │   ├── src/                   # index, db, clock, workingDays, auth,
 │   │   ├── routes/            #   routes/, services/
 │   │   └── services/
-│   ├── tests/                 # 27 automated tests
+│   ├── tests/                 # 65 automated tests
 │   ├── Dockerfile / docker-entrypoint.sh
 │   └── .env.example
 ├── frontend/                  # React (Vite) SPA

@@ -68,7 +68,7 @@ Presenter: Shruti Yadav. Time: ~10 minutes + demo.
   escalation happen in seconds — the panel demo.
 - Audit trail: who / what / old / new / when, append-only (DB trigger blocks
   UPDATE/DELETE).
-- 27 automated tests: working-day calculator, escalation, full API flow
+- 45 automated tests: working-day calculator, escalation, full API flow
   (27/27 passing).
 
 ## Slide 10 — What was hard (honestly)

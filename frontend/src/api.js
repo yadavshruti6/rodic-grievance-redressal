@@ -77,6 +77,21 @@ export async function api(path, { method = 'GET', body, form } = {}) {
 export const fmtDate = (iso) => (iso ? new Date(iso).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' }) : '—');
 export const fmtDay = (iso) => (iso ? new Date(iso).toLocaleDateString('en-IN', { timeZone: 'Asia/Kolkata' }) : '—');
 
+const ISO_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{3})?Z$/;
+const ISO_IN_TEXT_RE = /\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{3})?Z/g;
+/**
+ * Format a bare audit/notification value for display (defect 6, 1 Dec
+ * 2026): raw ISO timestamps such as 2026-12-03T12:30:00.000Z used to be
+ * shown to users verbatim. ISO-looking values become IST; anything else
+ * passes through untouched.
+ */
+export const fmtValue = (v) => (typeof v === 'string' && ISO_RE.test(v) ? fmtDate(v) : (v ?? '—'));
+/** Replace ISO timestamps embedded in free text (notification bodies)
+ * with IST-formatted ones. */
+export const fmtTextDates = (text) => (typeof text === 'string'
+  ? text.replace(ISO_IN_TEXT_RE, (m) => fmtDate(m))
+  : text);
+
 export const roleLabel = (role) => ({
   admin: 'Admin',
   officer_l1: 'Officer · Level 1',

@@ -51,19 +51,27 @@ export default function Admin() {
   const [holForm, setHolForm] = useState({ day: '', label: '' });
   const [clockForm, setClockForm] = useState({ enabled: false, value: '' });
   const [busy, setBusy] = useState(false);
-  // Defect 17: the server's current time, read from the Date header of the
-  // last API response (api.js captures it). Shown on the Test clock tab so
-  // the screen is never empty — even when no test clock is set.
+  // Defect 17, fixed 1 Dec 2026: the server's current time used to come
+  // from the HTTP Date header of the last API response (api.js captures
+  // it) — but browsers cannot read that header cross-origin, so the
+  // Test clock tab stayed on "loading…" forever on the live deployment.
+  // The test-clock endpoint now returns server_now / effective_now in
+  // its JSON body; the header is only a fallback for an older backend.
   const [serverTime, setServerTime] = useState(null);
+  const [effectiveNow, setEffectiveNow] = useState(null);
+
+  const applyClockResponse = useCallback((c) => {
+    setClock(c);
+    setClockForm({ enabled: !!c.enabled, value: c.value ? c.value.slice(0, 16) : '' });
+    setServerTime(c.server_now ? new Date(c.server_now) : getLastServerTime());
+    setEffectiveNow(c.effective_now ? new Date(c.effective_now) : null);
+  }, []);
 
   const refreshServerTime = useCallback(async () => {
     try {
-      const c = await api('/api/admin/test-clock');
-      setClock(c);
-      setClockForm({ enabled: !!c.enabled, value: c.value ? c.value.slice(0, 16) : '' });
-      setServerTime(getLastServerTime());
+      applyClockResponse(await api('/api/admin/test-clock'));
     } catch { /* keep the last known server time */ }
-  }, []);
+  }, [applyClockResponse]);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -76,15 +84,14 @@ export default function Admin() {
         api('/api/packages'),
         api('/api/admin/test-clock'),
       ]);
-      setRules(r); setHolidays(h); setUsers(u); setPackages(p); setClock(c);
-      setClockForm({ enabled: !!c.enabled, value: c.value ? c.value.slice(0, 16) : '' });
-      setServerTime(getLastServerTime());
+      setRules(r); setHolidays(h); setUsers(u); setPackages(p);
+      applyClockResponse(c);
     } catch (err) {
       setError(err.message || 'Could not load admin data');
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [applyClockResponse]);
 
   useEffect(() => { load(); }, [load]);
 
@@ -319,14 +326,14 @@ export default function Admin() {
             Move the server clock forward to verify SLA expiry and escalation without waiting days.
             Every deadline and every sweep uses this time while it is enabled.
           </p>
-          {/* Defect 17: the old screen showed nothing but an empty, disabled
-              "Test server time" field when no test clock was set. The current
-              server time and the effective time in use are now always shown.
-              Server time comes from the Date header of the last API response
-              (api.js captures it) — no new backend endpoint was needed.
-              Note: the backend ignores the test clock in production
-              (backend/src/clock.js honours it only outside production), so
-              on the live deployment the effective time is always real time. */}
+          {/* Defect 17, fixed 1 Dec 2026: the current server time and the
+              effective time in use are now always shown. Both come from
+              the test-clock endpoint's JSON body (server_now /
+              effective_now) — the old Date-header source is unreadable
+              cross-origin, which is why this screen used to stay on
+              "loading…" on the live deployment. In production the test
+              clock is ignored by design (clock.js honours it only outside
+              production), so the effective time is always real time. */}
           <dl className="kv" style={{ margin: '0 0 12px' }}>
             <dt>Current server time</dt>
             <dd><strong>{serverTime ? fmtDate(serverTime) : '—'}</strong>{' '}IST{!serverTime ? ' (loading…)' : ''}</dd>
@@ -334,7 +341,7 @@ export default function Admin() {
             <dd>
               {clock?.enabled && clock?.value
                 ? <><strong>{fmtDate(clock.value)}</strong>{' '}IST — test clock is ON</>
-                : <>{serverTime ? fmtDate(serverTime) : '—'}{' '}IST — test clock is OFF, server uses real time</>}
+                : <>{effectiveNow ? fmtDate(effectiveNow) : serverTime ? fmtDate(serverTime) : '—'}{' '}IST — test clock is OFF, server uses real time</>}
             </dd>
             <dt>Test clock status</dt>
             <dd>{clock?.enabled ? `Enabled — set to ${fmtDate(clock.value)} IST.` : 'Off — the server uses real time.'}</dd>

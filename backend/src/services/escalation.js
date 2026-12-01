@@ -16,6 +16,7 @@
 
 import { getNow } from '../clock.js';
 import { pool, withTx } from '../db.js';
+import { notify } from './notifications.js';
 import {
   AUTO_CLOSE_DAYS,
   ageWorkingDays,
@@ -24,6 +25,7 @@ import {
 import {
   addWorkingDays,
   computeDeadline,
+  formatIST,
   istAtHour,
   istDateKey,
   loadHolidays,
@@ -32,17 +34,12 @@ import {
 
 const SWEEP_LOCK_KEY = 20261130; // arbitrary advisory-lock key for this app
 
-async function notify(client, userIds, grievanceId, kind, title, body) {
-  for (const userId of [...new Set(userIds.filter(Boolean))]) {
-    for (const channel of ['in_app', 'email']) {
-      await client.query(
-        `INSERT INTO notifications (user_id, grievance_id, kind, channel, title, body)
-         VALUES ($1, $2, $3, $4, $5, $6)`,
-        [userId, grievanceId, kind, channel, title, body]
-      );
-    }
-  }
-}
+/** Deterministic idempotency keys (gap c): each of these events can
+ * happen at most once per grievance, so a re-run sweep can never
+ * double-notify even if the claim guard above were bypassed. */
+const escKey = (g, from, to) => `escalate:${g.id}:${from}:${to}`;
+const breachKey = (g) => `breach:${g.id}`;
+const autoCloseKey = (g) => `auto_close:${g.id}`;
 
 async function audit(client, grievanceId, actorId, action, field, oldValue, newValue) {
   await client.query(
@@ -110,7 +107,8 @@ export async function runEscalationSweep(nowOverride) {
           await audit(client, g.id, null, 'auto_close', 'status', 'Resolved', 'Closed');
           await notify(client, [g.raised_by_id, officerForLevel(g, g.level), ...(await adminIds(client))], g.id,
             'auto_closed', `Grievance ${g.number} auto-closed`,
-            `No reply within ${AUTO_CLOSE_DAYS} working days of the resolution, so the grievance was closed automatically.`);
+            `No reply within ${AUTO_CLOSE_DAYS} working days of the resolution, so the grievance was closed automatically.`,
+            autoCloseKey(g));
           result.autoClosed.push(g.number);
         }
         continue;
@@ -149,20 +147,34 @@ export async function runEscalationSweep(nowOverride) {
           new Date(g.resolve_deadline).toISOString(), newDeadline.toISOString());
         await notify(client, [g.raised_by_id, newOfficer, officerForLevel(g, fromLevel), ...(await adminIds(client))], g.id,
           'escalated', `Grievance ${g.number} escalated to Level ${toLevel}`,
-          `The deadline passed without action, so the grievance moved from Level ${fromLevel} to Level ${toLevel}. New deadline: ${newDeadline.toISOString()}.`);
+          `The deadline passed without action, so the grievance moved from Level ${fromLevel} to Level ${toLevel}. New deadline: ${formatIST(newDeadline)} IST.`,
+          escKey(g, fromLevel, toLevel));
         result.escalated.push({ number: g.number, from: fromLevel, to: toLevel });
       } else {
-        await client.query(
-          'UPDATE grievances SET breached=TRUE, updated_at=$2 WHERE id=$1',
+        // Breach exactly once — guarded at the DB-row level as well as
+        // by the escalations claim above. Only the sweep that flips
+        // breached false -> true writes the audit row and the
+        // notifications. A grievance already flagged breached (e.g. a
+        // seeded history that never inserted the level-3 claim row)
+        // records nothing new, however many sweeps run — previously the
+        // sweep re-recorded the breach on every boot until the claim
+        // row existed, which duplicated GRV-2026-0007's breach entries.
+        // The partial unique indexes in schema.sql
+        // (idx_audit_breach_once, idx_notifications_breached_once) are
+        // the database-level backstop for the same rule.
+        const flipped = await client.query(
+          'UPDATE grievances SET breached=TRUE, updated_at=$2 WHERE id=$1 AND breached=FALSE',
           [g.id, now]
         );
+        if (flipped.rowCount === 0) continue;
         await audit(client, g.id, null, 'breach', 'breached', 'false', 'true');
         // Defect 3: a breach previously notified only the contractor and
         // the L3 officer — never the admin, even though the admin list
         // is supposed to show it. Admins are added here too.
         await notify(client, [g.raised_by_id, officerForLevel(g, 3), ...(await adminIds(client))], g.id,
           'breached', `Grievance ${g.number} breached`,
-          'The Level 3 deadline passed without resolution. The grievance is marked Breached.');
+          'The Level 3 deadline passed without resolution. The grievance is marked Breached.',
+          breachKey(g));
         result.breached.push(g.number);
       }
     }

@@ -1,5 +1,5 @@
 import { useEffect, useState, useCallback, useRef } from 'react';
-import { api, cachedApi, invalidateCache, getToken, fmtDate, fmtDay } from '../api.js';
+import { api, cachedApi, invalidateCache, getToken, fmtDate, fmtDay, fmtValue } from '../api.js';
 import { Spinner, EmptyState, StatusBadge, LevelBadge, CategoryLabel } from '../components.jsx';
 
 const ACTION_LABELS = {
@@ -31,6 +31,8 @@ export default function GrievanceDetail({ user, id, onBack, onOpen }) {
   const [noteInternal, setNoteInternal] = useState(false);
   const [file, setFile] = useState(null);
   const [fileInternal, setFileInternal] = useState(false);
+  const [rating, setRating] = useState(0);
+  const [ratingComment, setRatingComment] = useState('');
 
   const isContractor = user.role === 'contractor';
   const isOfficer = user.role.startsWith('officer') || user.role === 'admin';
@@ -167,6 +169,45 @@ export default function GrievanceDetail({ user, id, onBack, onOpen }) {
     }
   };
 
+  // Stretch (1 Dec 2026): PDF acknowledgement letter — public fields only.
+  const downloadLetter = async () => {
+    try {
+      const res = await fetch(`/api/grievances/${id}/acknowledgement.pdf`, {
+        headers: { Authorization: `Bearer ${getToken()}` },
+      });
+      if (!res.ok) throw new Error(`Download failed (${res.status})`);
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `${g.number}-acknowledgement.pdf`;
+      a.click();
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      setError(err.message);
+    }
+  };
+
+  // Stretch (1 Dec 2026): contractor satisfaction rating at closure.
+  const submitRating = async () => {
+    if (!rating) { setError('Choose a rating from 1 to 5 stars.'); return; }
+    setBusy(true);
+    setError('');
+    try {
+      const updated = await api(`/api/grievances/${id}/satisfaction`, {
+        method: 'POST',
+        body: { rating, comment: ratingComment.trim() || undefined },
+      });
+      setG(updated);
+      invalidateCache(`/api/grievances/${id}`);
+      setNotice('Thank you — your rating was recorded.');
+    } catch (err) {
+      setError(err.message || 'Could not save the rating');
+    } finally {
+      setBusy(false);
+    }
+  };
+
   if (loading) return <Spinner label="Loading grievance…" />;
   if (error && !g) return <div className="err" role="alert">{error} <button className="btn ghost small" onClick={load}>Retry</button></div>;
   if (!g) return null;
@@ -191,9 +232,10 @@ export default function GrievanceDetail({ user, id, onBack, onOpen }) {
           <h1>{g.number} — {g.subject}</h1>
           <p>{g.company_name}{' '}·{' '}{g.package_code}{' '}—{' '}{g.package_name}{' '}· raised by{' '}{g.raised_by_name}</p>
         </div>
-        <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+        <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
           <LevelBadge level={g.level} breached={g.breached} />
           <StatusBadge status={g.status} />
+          <button className="btn ghost small" onClick={downloadLetter}>Acknowledgement (PDF)</button>
         </div>
       </div>
 
@@ -261,6 +303,38 @@ export default function GrievanceDetail({ user, id, onBack, onOpen }) {
                 : 'No actions are available to you for this grievance at its current status.'}
             </p>
           )}
+          {/* Stretch (1 Dec 2026): contractor satisfaction rating at closure. */}
+          {g.status === 'Closed' && (
+            <div style={{ marginTop: 20 }}>
+              <h3>Satisfaction</h3>
+              {g.satisfaction_rating ? (
+                <p>
+                  Rated <strong>{'★'.repeat(g.satisfaction_rating)}{'☆'.repeat(5 - g.satisfaction_rating)}</strong>
+                  {' '}({g.satisfaction_rating}/5)
+                  {g.satisfaction_comment ? <><br />“{g.satisfaction_comment}”</> : null}
+                </p>
+              ) : isContractor ? (
+                <>
+                  <p className="sub">How was this grievance handled? Your rating is recorded once.</p>
+                  <div className="btn-row" role="group" aria-label="Satisfaction rating">
+                    {[1, 2, 3, 4, 5].map((n) => (
+                      <button key={n} type="button" className={rating >= n ? 'btn small' : 'btn ghost small'}
+                        onClick={() => setRating(n)} aria-label={`${n} star${n > 1 ? 's' : ''}`}>
+                        {rating >= n ? '★' : '☆'} {n}
+                      </button>
+                    ))}
+                  </div>
+                  <textarea value={ratingComment} onChange={(e) => setRatingComment(e.target.value)}
+                    placeholder="Anything to add? (optional, max 500 characters)" maxLength={500} />
+                  <div className="btn-row">
+                    <button className="btn" disabled={busy || !rating} onClick={submitRating}>Submit rating</button>
+                  </div>
+                </>
+              ) : (
+                <p className="muted">Not rated yet — the contractor can rate this closed grievance.</p>
+              )}
+            </div>
+          )}
         </div>
       </div>
 
@@ -269,8 +343,10 @@ export default function GrievanceDetail({ user, id, onBack, onOpen }) {
           {/* Defect 14: every note is now badged Internal or Public, and the
               heading names the distinction — previously only internal notes
               carried a badge, so a public note (e.g. on GRV-2026-0002) showed
-              no badge at all and its visibility was ambiguous. */}
-          <h2>Notes &amp; discussion — internal &amp; public</h2>
+              no badge at all and its visibility was ambiguous.
+              Defect 3 (1 Dec 2026): contractors only ever see public notes,
+              so the heading must not say "internal & public" to them. */}
+          <h2>{isContractor ? 'Notes & discussion — public notes only' : 'Notes & discussion — internal & public'}</h2>
           <p className="sub">
             {isContractor
               ? 'You see only public notes. Internal notes and files are never shown to contractors.'
@@ -351,7 +427,10 @@ export default function GrievanceDetail({ user, id, onBack, onOpen }) {
                 <strong>{a.action.replace(/_/g, ' ')}</strong>
                 {a.field ? ` — ${a.field}` : ''}
                 {a.old_value || a.new_value ? (
-                  <>: <code>{a.old_value ?? '—'}</code> → <code>{a.new_value ?? '—'}</code></>
+                  // Defect 6 (1 Dec 2026): audit values are stored as raw
+                  // ISO strings; format them as IST dates on screen instead
+                  // of showing "2026-12-03T12:30:00.000Z" to users.
+                  <>: <code>{fmtValue(a.old_value)}</code> → <code>{fmtValue(a.new_value)}</code></>
                 ) : null}
                 <div className="t">{a.actor_name || 'System'} · {fmtDate(a.created_at)}</div>
               </li>

@@ -1,0 +1,38 @@
+# Render Blueprint — Rodic grievance redressal (gap a, 1 Dec 2026).
+#
+# This file defines ONLY the persistent escalation sweep. The web service
+# (backend, Render Web Service) and the database (Render Postgres Free)
+# already exist and are NOT defined here — defining them again would
+# create duplicates.
+#
+# What it is: a Render Cron Job that calls POST /api/admin/sweep every 5
+# minutes with the CRON_SECRET bearer token (see
+# backend/src/cron-sweep.js). The in-process 60 s timer in the web
+# service stays the primary trigger; the cron is the backstop for when
+# the web service is down or asleep (the Render free tier spins down
+# after inactivity). The sweep endpoint holds the advisory lock and the
+# exactly-once claim, so a cron tick racing the in-process timer is
+# harmless.
+#
+# How to enable (two steps, both in the Render dashboard):
+#   1. Web service → Environment → add CRON_SECRET with a long random
+#      value (e.g. `openssl rand -hex 32`).
+#   2. New → Cron Job (or apply this blueprint) with the same CRON_SECRET
+#      value and API_URL set to the web service URL. The value MUST match
+#      on both services, or the sweep endpoint answers 401.
+# CRON_SECRET is declared `sync: false` below on purpose: Render must not
+# generate a different value for the cron job than the one on the web
+# service. Set it by hand in the dashboard.
+services:
+  - type: cron
+    name: rodic-sweep
+    env: node
+    rootDir: backend
+    schedule: "*/5 * * * *"
+    buildCommand: npm ci
+    startCommand: node src/cron-sweep.js
+    envVars:
+      - key: API_URL
+        value: https://rodic-grievance-redressal.onrender.com
+      - key: CRON_SECRET
+        sync: false

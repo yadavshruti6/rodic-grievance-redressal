@@ -1,5 +1,5 @@
 import { useEffect, useState, useCallback } from 'react';
-import { api, fmtDate } from '../api.js';
+import { api, fmtDate, fmtTextDates } from '../api.js';
 import { Spinner, EmptyState } from '../components.jsx';
 
 export default function Notifications({ onOpen, onRead }) {
@@ -68,7 +68,10 @@ export default function Notifications({ onOpen, onRead }) {
             <div key={n.id} className={`notif${n.is_read ? '' : ' unread'}`}>
               <div className="body">
                 <strong>{n.title}</strong>
-                <div>{n.body}</div>
+                {/* Defect 6 (1 Dec 2026): older notification bodies contain
+                    raw ISO timestamps; format them as IST on screen. New
+                    bodies are already written in IST by the backend. */}
+                <div>{fmtTextDates(n.body)}</div>
                 <div className="meta">
                   {fmtDate(n.created_at)} · {n.kind} · {n.channel === 'in_app' ? 'In-app' : 'Email outbox'}
                   {n.grievance_number ? ` · ${n.grievance_number}` : ''}

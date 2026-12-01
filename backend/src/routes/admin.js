@@ -1,10 +1,46 @@
 import express from 'express';
-import { pool } from '../db.js';
+import { pool, withTx } from '../db.js';
 import { requireAuth, requireRole } from '../auth.js';
-import { getTestClock, setTestClock } from '../clock.js';
+import { getNow, getTestClock, setTestClock } from '../clock.js';
 import { runEscalationSweep } from '../services/escalation.js';
+import {
+  OUTBOX_LOCK_KEY,
+  noEmailProviderSender,
+  processOutbox,
+} from '../services/notifications.js';
 
 const router = express.Router();
+
+/**
+ * Gap (a): the Render Cron Job calls POST /api/admin/sweep with a shared
+ * secret instead of a user session. `CRON_SECRET` must be set to the same
+ * value on the web service and on the cron job (Render dashboard →
+ * Environment; see render.yaml + README). When it is unset, bearer auth
+ * is disabled and the endpoint requires an admin session exactly as
+ * before. A wrong token is 401; a valid session without the admin role
+ * is 403.
+ */
+function requireAdminOrCron(req, res, next) {
+  const secret = process.env.CRON_SECRET;
+  const header = req.headers.authorization || '';
+  if (secret && header === `Bearer ${secret}`) return next();
+  return requireAuth(req, res, (err) => {
+    if (err) return next(err);
+    return requireRole('admin')(req, res, next);
+  });
+}
+
+// ------------------------------------------------------------ sweep
+// Manual trigger (panel demo) AND the Render Cron Job target (gap a:
+// every 5 minutes). The endpoint holds the advisory lock + exactly-once
+// claim, so a cron tick racing the in-process 60 s timer is harmless.
+router.post('/sweep', requireAdminOrCron, async (req, res, next) => {
+  try {
+    const result = await runEscalationSweep();
+    res.json(result);
+  } catch (err) { next(err); }
+});
+
 router.use(requireAuth, requireRole('admin'));
 
 // ------------------------------------------------------------ routing rules
@@ -98,9 +134,28 @@ router.delete('/holidays/:id', async (req, res, next) => {
 });
 
 // ------------------------------------------------------------ test clock
+// Defect 4 (1 Dec 2026): the Admin test-clock screen read the server time
+// from the HTTP `Date` response header. `Date` is NOT a CORS-safelisted
+// response header, so a cross-origin frontend (Vercel → Render) can never
+// read it — the screen stayed on "Current server time — IST (loading…)"
+// forever in production, while it worked in local dev (same-origin proxy).
+// The server time now travels in this JSON body — the same source the
+// dashboard "Figures as of" line already uses, which is why that one
+// always worked. `server_now` is the real wall-clock time;
+// `effective_now` is the time the SLA engine actually uses (the test
+// clock when enabled outside production, real time otherwise).
+async function testClockResponse() {
+  const clock = await getTestClock(pool);
+  return {
+    ...clock,
+    server_now: new Date().toISOString(),
+    effective_now: (await getNow(pool)).toISOString(),
+  };
+}
+
 router.get('/test-clock', async (req, res, next) => {
   try {
-    res.json(await getTestClock(pool));
+    res.json(await testClockResponse());
   } catch (err) { next(err); }
 });
 
@@ -111,14 +166,58 @@ router.post('/test-clock', async (req, res, next) => {
       return res.status(400).json({ error: 'Invalid ISO timestamp' });
     }
     await setTestClock(pool, !!enabled, value || null);
-    res.json(await getTestClock(pool));
+    res.json(await testClockResponse());
   } catch (err) { next(err); }
 });
 
-// ------------------------------------------------------------ manual sweep (panel demo)
-router.post('/sweep', async (req, res, next) => {
+// ------------------------------------------------------------ notification outbox (gap c)
+// GET /api/admin/outbox — list the email outbox, optionally by status.
+// POST /api/admin/outbox/retry — run one bounded retry pass over due
+// email rows (backoff 1m/5m/15m/1h/6h, max 5 attempts, then `failed`).
+// The pass uses the default sender, which declines every row because no
+// real email provider is configured in this build — so it reports
+// `skipped` and leaves rows pending. A real provider plugs in as the
+// `sendEmail` argument to processOutbox() (services/notifications.js).
+router.get('/outbox', async (req, res, next) => {
   try {
-    const result = await runEscalationSweep();
+    const status = req.query.status;
+    if (status && !['pending', 'sent', 'failed'].includes(status)) {
+      return res.status(400).json({ error: 'status must be pending, sent or failed' });
+    }
+    const limit = Math.min(Math.max(Number(req.query.limit) || 100, 1), 500);
+    const params = [];
+    let where = "WHERE n.channel = 'email'";
+    if (status) { params.push(status); where += ` AND n.status = $${params.length}`; }
+    params.push(limit);
+    const { rows } = await pool.query(
+      `SELECT n.*, u.name AS user_name, u.email AS user_email
+         FROM notifications n JOIN users u ON u.id = n.user_id
+        ${where} ORDER BY n.created_at DESC LIMIT $${params.length}`,
+      params
+    );
+    const { rows: counts } = await pool.query(
+      `SELECT status, COUNT(*)::int AS n FROM notifications
+        WHERE channel = 'email' GROUP BY status`
+    );
+    res.json({
+      rows,
+      counts: Object.fromEntries(counts.map((c) => [c.status, c.n])),
+      note: 'No real email is sent in this build — email rows stay pending until a provider is configured.',
+    });
+  } catch (err) { next(err); }
+});
+
+router.post('/outbox/retry', async (req, res, next) => {
+  try {
+    const result = await withTx(async (client) => {
+      const { rows: lockRows } = await client.query(
+        'SELECT pg_try_advisory_xact_lock($1) AS locked', [OUTBOX_LOCK_KEY]
+      );
+      if (!lockRows[0].locked) {
+        return { processed: 0, sent: 0, failed: 0, skipped: 0, note: 'another retry pass is running' };
+      }
+      return processOutbox(client, noEmailProviderSender);
+    });
     res.json(result);
   } catch (err) { next(err); }
 });

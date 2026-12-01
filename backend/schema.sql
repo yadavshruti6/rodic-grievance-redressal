@@ -166,6 +166,11 @@ CREATE INDEX IF NOT EXISTS idx_escalations_grievance ON escalations(grievance_id
 
 -- Notifications outbox: one row per (recipient, channel). The `email`
 -- rows are the email outbox — no real email is sent in this build.
+-- Gap (c), closed 1 Dec 2026: `idempotency_key` makes notify()
+-- exactly-once per key (partial unique index below); `status` /
+-- `attempts` / `next_attempt_at` drive the bounded retry in
+-- services/notifications.js. `in_app` rows are delivered at write time
+-- (`sent`); `email` rows start `pending` until a sender marks them sent.
 CREATE TABLE IF NOT EXISTS notifications (
   id           SERIAL PRIMARY KEY,
   user_id      INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -175,10 +180,44 @@ CREATE TABLE IF NOT EXISTS notifications (
   title        TEXT NOT NULL,
   body         TEXT NOT NULL,
   is_read      BOOLEAN NOT NULL DEFAULT FALSE,
+  idempotency_key TEXT,
+  status       TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','sent','failed')),
+  attempts     INTEGER NOT NULL DEFAULT 0,
+  last_error   TEXT,
+  last_attempt_at TIMESTAMPTZ,
+  next_attempt_at TIMESTAMPTZ,
   created_at   TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS idx_notifications_user ON notifications(user_id, is_read);
 CREATE INDEX IF NOT EXISTS idx_notifications_grievance ON notifications(grievance_id);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_notifications_breached_once
+  ON notifications (grievance_id, user_id, channel) WHERE kind = 'breached';
+-- Idempotent upgrade path for databases created before 1 Dec 2026
+-- (CREATE TABLE IF NOT EXISTS above does not add columns to an existing
+-- table). These ALTERs MUST come before the indexes below, which
+-- reference the new columns. Every statement here is safe to re-run
+-- via `npm run migrate`.
+ALTER TABLE notifications ADD COLUMN IF NOT EXISTS idempotency_key TEXT;
+ALTER TABLE notifications ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'pending';
+ALTER TABLE notifications ADD COLUMN IF NOT EXISTS attempts INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE notifications ADD COLUMN IF NOT EXISTS last_error TEXT;
+ALTER TABLE notifications ADD COLUMN IF NOT EXISTS last_attempt_at TIMESTAMPTZ;
+ALTER TABLE notifications ADD COLUMN IF NOT EXISTS next_attempt_at TIMESTAMPTZ;
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'notifications_status_check') THEN
+    ALTER TABLE notifications ADD CONSTRAINT notifications_status_check
+      CHECK (status IN ('pending','sent','failed'));
+  END IF;
+END $$;
+-- Idempotency-key index (gap c): one row per key, ever. Partial so
+-- legacy rows without a key are unaffected.
+CREATE UNIQUE INDEX IF NOT EXISTS idx_notifications_idempotency_key
+  ON notifications (idempotency_key) WHERE idempotency_key IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_notifications_outbox
+  ON notifications (channel, status, next_attempt_at) WHERE channel = 'email';
+-- in_app rows are delivered at write time, not queued.
+UPDATE notifications SET status = 'sent' WHERE channel = 'in_app' AND status = 'pending';
 
 -- Audit trail: append-only. A trigger blocks UPDATE/DELETE.
 CREATE TABLE IF NOT EXISTS audit_log (
@@ -192,6 +231,18 @@ CREATE TABLE IF NOT EXISTS audit_log (
   created_at   TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS idx_audit_grievance ON audit_log(grievance_id, created_at);
+
+-- Breach idempotency at the database level (defect 5, 1 Dec 2026): one
+-- breach audit entry per grievance, ever. The sweep's conditional UPDATE
+-- (SET breached ... WHERE breached = FALSE) is the first guard; this
+-- partial unique index is the backstop, so no code path — sweep, seed,
+-- or a future admin tool — can record the same breach twice.
+-- Note: a grievance that breaches, is resolved, reopens and breaches
+-- again is still recorded once — the escalations claim
+-- UNIQUE(grievance_id, from_level) already prevents the sweep from
+-- recording a second breach, so the index matches the sweep's semantics.
+CREATE UNIQUE INDEX IF NOT EXISTS idx_audit_breach_once
+  ON audit_log (grievance_id) WHERE action = 'breach';
 
 CREATE OR REPLACE FUNCTION forbid_audit_mutation() RETURNS trigger AS $$
 BEGIN
@@ -210,3 +261,11 @@ CREATE TABLE IF NOT EXISTS settings (
   value      TEXT NOT NULL,
   updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+
+-- Contractor satisfaction rating at closure (stretch, 1 Dec 2026): the
+-- raising contractor may rate a Closed grievance once, 1–5 stars, with an
+-- optional comment. Kept on the grievance row; never mixed with internal
+-- notes (it is the contractor's own feedback, visible to all roles).
+ALTER TABLE grievances ADD COLUMN IF NOT EXISTS satisfaction_rating SMALLINT CHECK (satisfaction_rating BETWEEN 1 AND 5);
+ALTER TABLE grievances ADD COLUMN IF NOT EXISTS satisfaction_comment TEXT;
+ALTER TABLE grievances ADD COLUMN IF NOT EXISTS satisfaction_rated_at TIMESTAMPTZ;

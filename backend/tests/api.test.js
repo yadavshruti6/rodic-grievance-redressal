@@ -10,6 +10,8 @@ process.env.DATABASE_URL = 'postgres://rodic:rodic@127.0.0.1:5432/rodic_test_api
 
 const { testPool, resetDb, seedMinimal } = await import('./helpers.js');
 const { createApp } = await import('../src/index.js');
+const { setActiveVariant } = await import('../src/variants.js');
+const { computeDeadline, istDateKey } = await import('../src/workingDays.js');
 
 const FRI_1700_IST = '2026-12-04T11:30:00.000Z'; // Friday 17:00 IST
 const TUE_1700_IST = '2026-12-08T11:30:00.000Z'; // Tuesday 17:00 IST
@@ -218,6 +220,51 @@ describe('grievance API', () => {
     assert.equal(new Date(g.original_resolve_deadline).toISOString(), '2026-12-15T12:30:00.000Z');
   });
 
+  it('test-clock endpoint returns real server time and the effective time (defect 4)', async () => {
+    const admin = await login('admin@test.demo');
+    const r = await api('/api/admin/test-clock', json('GET', admin));
+    await expectStatus(r, 200, 'test-clock');
+    const c = await r.json();
+    // server_now is the real wall-clock time. It must travel in the JSON
+    // body — the old source (the HTTP Date header) is unreadable
+    // cross-origin, which is why the Admin screen used to stay on
+    // "loading…" on the live deployment.
+    assert.ok(c.server_now, 'test-clock response must include server_now');
+    assert.ok(Math.abs(new Date(c.server_now).getTime() - Date.now()) < 120000,
+      'server_now should be real time');
+    // The pause test left the clock at Tue 17:00 IST, so the effective
+    // time the SLA engine uses is the test clock, not real time.
+    assert.equal(c.enabled, true);
+    assert.equal(new Date(c.effective_now).toISOString(), TUE_1700_IST);
+    // Reset the clock so later tests see real time.
+    const off = await api('/api/admin/test-clock', json('POST', admin, { enabled: false, value: null }));
+    await expectStatus(off, 200, 'disable test clock');
+    const c2 = await (await api('/api/admin/test-clock', json('GET', admin))).json();
+    assert.equal(c2.enabled, false);
+    assert.ok(Math.abs(new Date(c2.effective_now).getTime() - Date.now()) < 120000,
+      'with the test clock off, effective time is real time');
+  });
+
+  it('contractor audit shows friendly labels, never internal field names (defect 7)', async () => {
+    const r = await api(`/api/grievances/${grievanceId}/audit`, json('GET', contractorToken));
+    await expectStatus(r, 200, 'contractor audit');
+    const rows = await r.json();
+    assert.ok(rows.length > 0, 'contractor should see audit rows');
+    const RAW = ['status', 'level', 'resolve_deadline', 'ack_deadline', 'breached', 'total_paused_working_days'];
+    for (const a of rows) {
+      assert.ok(!RAW.includes(a.field), `contractor saw raw DB field name: ${a.field}`);
+    }
+    // The pause/resume wrote a paused-days row — contractors see the
+    // friendly label, not the column name.
+    assert.ok(rows.some((a) => a.field === 'Paused working days'),
+      'contractor audit should show "Paused working days"');
+    // Officers still see the raw column names.
+    const o = await api(`/api/grievances/${grievanceId}/audit`, json('GET', officerToken));
+    const orows = await o.json();
+    assert.ok(orows.some((a) => a.field === 'total_paused_working_days'),
+      'officer audit should still show the raw field name');
+  });
+
   it('rejects invalid transitions and wrong roles', async () => {
     const r = await api(`/api/grievances/${grievanceId}/status`, json('POST', contractorToken, { to: 'Resolved' }));
     assert.equal(r.status, 400);
@@ -247,8 +294,11 @@ describe('grievance API', () => {
     const data = await r.json();
     assert.match(data.error, /already exists/);
     // A different officer chain for the same category + package is fine.
+    // (The chain must differ from BOTH the seed rule (l1, l2, l3) and the
+    // rule the previous test created (l2, l2, l3) — changing only level 1
+    // back to l1 reproduces the seed rule and is correctly a 409.)
     const r2 = await api('/api/admin/routing', json('POST', admin, {
-      ...body, level1_officer_id: ids.l1,
+      ...body, level1_officer_id: ids.l1, level2_officer_id: ids.l1,
     }));
     assert.equal(r2.status, 201);
   });
@@ -297,5 +347,140 @@ describe('grievance API', () => {
     assert.ok(dash.totals.total >= 2);
     assert.ok(dash.open_by_level['1'] >= 1);
     assert.ok('0-7' in dash.ageing_buckets_working_days);
+  });
+
+  it('variant A (when active): amounts over Rs 25 lakh start at Level 2', async () => {
+    // The latest routing rule for this category + package decides the
+    // officers (earlier tests created several) — read it instead of
+    // assuming the seed rule's officers.
+    const admin = await login('admin@test.demo');
+    const rules = await (await api('/api/admin/routing', json('GET', admin))).json();
+    const latest = rules.find((x) => x.category === 'payment_delay' && x.package_id === ids.package);
+    const mk = (subject, amount) => api('/api/grievances', json('POST', contractorToken, {
+      package_id: ids.package, category: 'payment_delay', subject,
+      description: 'Variant A probe.', amount_involved: amount, confirm_duplicate: true,
+    }));
+    // Default (inactive): a high-value grievance still starts at Level 1.
+    let r = await mk('High-value bill unpaid (core rules)', 3000000);
+    await expectStatus(r, 201, 'high-value create (core)');
+    let g = await r.json();
+    assert.equal(g.level, 1, 'core rules: high-value grievance starts at Level 1');
+    assert.equal(g.current_officer_id, latest.level1_officer_id);
+
+    setActiveVariant('A');
+    try {
+      r = await mk('High-value bill unpaid (variant A)', 3000000);
+      await expectStatus(r, 201, 'high-value create (variant A)');
+      g = await r.json();
+      assert.equal(g.level, 2, 'variant A: over Rs 25 lakh starts at Level 2');
+      assert.equal(g.current_officer_id, latest.level2_officer_id);
+      assert.equal(g.ack_deadline, null, 'variant A: no L1 ack step at Level 2');
+      r = await mk('Bill at the Rs 25 lakh threshold (variant A)', 2500000);
+      g = await r.json();
+      assert.equal(g.level, 1, 'variant A: exactly Rs 25 lakh stays at Level 1');
+    } finally {
+      setActiveVariant(null);
+    }
+  });
+
+  it('variant C (when active): second dispute goes straight to Level 3 with a 3-day deadline', async () => {
+    const officer = officerToken;
+    // First dispute (core rules): normal reopen, level unchanged.
+    let r = await api(`/api/grievances/${grievanceId}/status`, json('POST', officer, { to: 'Resolved', reply: 'Paid in full.' }));
+    await expectStatus(r, 200, 'resolve');
+    r = await api(`/api/grievances/${grievanceId}/status`, json('POST', contractorToken, { to: 'Under review' }));
+    await expectStatus(r, 200, 'first dispute (core)');
+    let g = await r.json();
+    assert.equal(g.status, 'Under review');
+    assert.equal(g.level, 1, 'first dispute reopens at the same level');
+    assert.equal(g.reopened_count, 1);
+
+    // Second dispute with variant C active: straight to Level 3.
+    r = await api(`/api/grievances/${grievanceId}/status`, json('POST', officer, { to: 'Resolved', reply: 'Paid again.' }));
+    await expectStatus(r, 200, 'resolve again');
+    setActiveVariant('C');
+    try {
+      r = await api(`/api/grievances/${grievanceId}/status`, json('POST', contractorToken, { to: 'Under review' }));
+      await expectStatus(r, 200, 'second dispute (variant C)');
+      g = await r.json();
+      assert.equal(g.status, 'Under review');
+      assert.equal(g.level, 3, 'variant C: second dispute goes straight to Level 3');
+      assert.equal(g.current_officer_id, ids.l3);
+      assert.equal(g.reopened_count, 2);
+      const expected = computeDeadline(istDateKey(new Date()), 3, new Set(['2026-12-07']));
+      assert.equal(new Date(g.resolve_deadline).toISOString(), expected.toISOString(),
+        'variant C: second dispute gets a 3-working-day deadline');
+    } finally {
+      setActiveVariant(null);
+    }
+  });
+
+  it('exports the grievance register as Excel with public fields only', async () => {
+    const ExcelJS = (await import('exceljs')).default;
+    const admin = await login('admin@test.demo');
+    const r = await api('/api/grievances/export.xlsx', json('GET', admin));
+    assert.equal(r.status, 200);
+    assert.match(r.headers.get('content-type'), /spreadsheetml\.sheet/);
+    const wb = new ExcelJS.Workbook();
+    await wb.xlsx.load(await r.arrayBuffer());
+    const ws = wb.getWorksheet('Grievance register');
+    assert.ok(ws, 'workbook must have a Grievance register sheet');
+    const header = ws.getRow(1).values.map(String).join(' | ');
+    assert.match(header, /Grievance no\./);
+    assert.match(header, /Satisfaction/);
+    let found = false;
+    let leaked = false;
+    ws.eachRow((row) => {
+      const text = row.values.map(String).join(' | ');
+      if (text.includes('GRV-2026-0001')) found = true;
+      if (text.includes('INTERNAL SECRET')) leaked = true;
+    });
+    assert.ok(found, 'register must include GRV-2026-0001');
+    assert.ok(!leaked, 'register must never contain internal-note text');
+  });
+
+  it('serves a PDF acknowledgement letter with the grievance number', async () => {
+    const r = await api(`/api/grievances/${grievanceId}/acknowledgement.pdf`, json('GET', contractorToken));
+    assert.equal(r.status, 200);
+    assert.match(r.headers.get('content-type'), /application\/pdf/);
+    const buf = Buffer.from(await r.arrayBuffer());
+    assert.equal(buf.subarray(0, 4).toString(), '%PDF');
+    // PDFKit writes text as hex strings even with compress:false, so
+    // decode every <...> hex run before searching the letter's text.
+    const raw = buf.toString('latin1');
+    const parts = [];
+    for (const m of raw.matchAll(/<([0-9A-Fa-f\s]+)>/g)) {
+      const hex = m[1].replace(/\s+/g, '');
+      if (hex.length > 0 && hex.length % 2 === 0) parts.push(Buffer.from(hex, 'hex').toString('latin1'));
+    }
+    const text = parts.join('');
+    assert.ok(text.includes('GRV-2026-0001'), 'letter must show the grievance number');
+    assert.ok(text.includes('Acknowledgement of Grievance'));
+    assert.ok(!text.includes('INTERNAL SECRET'), 'letter must never contain internal-note text');
+  });
+
+  it('lets the raising contractor rate a Closed grievance once, 1-5', async () => {
+    // The shared grievance is Under review at Level 3 after the variant C
+    // test — only its CURRENT officer (L3) may resolve it.
+    const l3 = await login('l3@test.demo');
+    let r = await api(`/api/grievances/${grievanceId}/status`, json('POST', l3, { to: 'Resolved', reply: 'Paid in full.' }));
+    await expectStatus(r, 200, 'resolve for rating');
+    r = await api(`/api/grievances/${grievanceId}/status`, json('POST', contractorToken, { to: 'Closed' }));
+    await expectStatus(r, 200, 'contractor closes');
+    r = await api(`/api/grievances/${grievanceId}/satisfaction`, json('POST', contractorToken, {
+      rating: 5, comment: 'Resolved quickly, thank you.',
+    }));
+    await expectStatus(r, 200, 'rate 5 stars');
+    const g = await r.json();
+    assert.equal(g.satisfaction_rating, 5);
+    assert.equal(g.satisfaction_comment, 'Resolved quickly, thank you.');
+    // A second rating is rejected; an out-of-range rating is rejected;
+    // an officer may not rate it.
+    r = await api(`/api/grievances/${grievanceId}/satisfaction`, json('POST', contractorToken, { rating: 4 }));
+    assert.equal(r.status, 409);
+    r = await api(`/api/grievances/${grievanceId}/satisfaction`, json('POST', contractorToken, { rating: 6 }));
+    assert.equal(r.status, 400);
+    r = await api(`/api/grievances/${grievanceId}/satisfaction`, json('POST', l3, { rating: 5 }));
+    assert.equal(r.status, 403);
   });
 });
