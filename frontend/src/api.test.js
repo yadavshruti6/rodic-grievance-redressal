@@ -90,4 +90,20 @@ describe('cachedApi user scoping (fix pass 3)', () => {
     await api.cachedApi('/api/packages', 60000);
     assert.equal(fetchCalls, 2, 'packages fetched once, dashboard once');
   });
+
+  it('apiUrl() builds download URLs from the API base, not the frontend origin', async () => {
+    // Fix pass 6: file downloads used to use relative /api/... URLs, which
+    // work in local dev (Vite proxy) but on Vercel hit the SPA rewrite and
+    // returned the HTML shell instead of the file. apiUrl() prefixes the
+    // configured VITE_API_URL. Under plain Node (this test) import.meta.env
+    // does not exist, so the base is '' and the path is returned unchanged
+    // — the configured-base case is proven by the production build + the
+    // live download check (see audit-2026-12-01.md).
+    const { apiUrl } = await import('./api.js');
+    assert.equal(
+      apiUrl('/api/grievances/1/acknowledgement.pdf'),
+      '/api/grievances/1/acknowledgement.pdf',
+    );
+    assert.equal(apiUrl('/api/grievances/export.xlsx'), '/api/grievances/export.xlsx');
+  });
 });

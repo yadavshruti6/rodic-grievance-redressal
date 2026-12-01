@@ -1,5 +1,5 @@
 import { useEffect, useState, useCallback, useRef } from 'react';
-import { api, cachedApi, invalidateCache, getToken, fmtDate, fmtDay, fmtValue } from '../api.js';
+import { api, cachedApi, invalidateCache, getToken, apiUrl, fmtDate, fmtDay, fmtValue } from '../api.js';
 import { isNumericId } from '../router.js';
 import { Spinner, EmptyState, StatusBadge, LevelBadge, CategoryLabel } from '../components.jsx';
 
@@ -127,6 +127,13 @@ export default function GrievanceDetail({ user, id, onBack, onOpen, onNotFound }
   useEffect(() => { load(); }, [load]);
 
   const doStatus = async (to) => {
+    // The backend requires a written reply to resolve (assignment: L1
+    // "resolves with a written reply"). Check client-side too so the
+    // officer gets the message before the request goes out.
+    if (to === 'Resolved' && !reason.trim()) {
+      setError('A written reply is required to resolve a grievance');
+      return;
+    }
     setBusy(true);
     setNotice('');
     setError('');
@@ -207,7 +214,7 @@ export default function GrievanceDetail({ user, id, onBack, onOpen, onNotFound }
 
   const download = async (att) => {
     try {
-      const res = await fetch(`/api/grievances/attachments/${att.id}/download`, {
+      const res = await fetch(apiUrl(`/api/grievances/attachments/${att.id}/download`), {
         headers: { Authorization: `Bearer ${getToken()}` },
       });
       if (!res.ok) throw new Error(`Download failed (${res.status})`);
@@ -226,7 +233,7 @@ export default function GrievanceDetail({ user, id, onBack, onOpen, onNotFound }
   // Stretch (1 Dec 2026): PDF acknowledgement letter — public fields only.
   const downloadLetter = async () => {
     try {
-      const res = await fetch(`/api/grievances/${numericId}/acknowledgement.pdf`, {
+      const res = await fetch(apiUrl(`/api/grievances/${numericId}/acknowledgement.pdf`), {
         headers: { Authorization: `Bearer ${getToken()}` },
       });
       if (!res.ok) throw new Error(`Download failed (${res.status})`);

@@ -1,6 +1,6 @@
 import express from 'express';
 import { pool, withTx } from '../db.js';
-import { requireAuth, requireRole } from '../auth.js';
+import { requireAuth, requireRole, hashPassword } from '../auth.js';
 import { getNow, getTestClock, setTestClock } from '../clock.js';
 import { runEscalationSweep } from '../services/escalation.js';
 import {
@@ -162,6 +162,17 @@ router.get('/test-clock', async (req, res, next) => {
 
 router.post('/test-clock', async (req, res, next) => {
   try {
+    // The test clock is a development-mode feature (assignment PDF:
+    // "In dev mode, an admin screen lets the panel set the server's
+    // current time"). In production the engine always uses real time
+    // (clock.js), so accepting a value here would silently do nothing —
+    // refuse explicitly instead. The panel scenario runs on the local /
+    // Docker deployment (NODE_ENV=development), not on the live link.
+    if (process.env.NODE_ENV === 'production') {
+      return res.status(400).json({
+        error: 'Test clock is disabled in production. Run the panel scenario on the local / Docker deployment (NODE_ENV=development).',
+      });
+    }
     const { enabled, value } = req.body;
     if (enabled && value && Number.isNaN(new Date(value).getTime())) {
       return res.status(400).json({ error: 'Invalid ISO timestamp' });
@@ -223,6 +234,13 @@ router.post('/outbox/retry', async (req, res, next) => {
   } catch (err) { next(err); }
 });
 
+router.get('/companies', async (req, res, next) => {
+  try {
+    const { rows } = await pool.query('SELECT id, name FROM companies ORDER BY name');
+    res.json(rows);
+  } catch (err) { next(err); }
+});
+
 router.get('/users', async (req, res, next) => {
   try {
     const { rows } = await pool.query(
@@ -233,11 +251,62 @@ router.get('/users', async (req, res, next) => {
   } catch (err) { next(err); }
 });
 
+// Admin manages users (assignment PDF: Admin "manages users, packages,
+// the routing table and the holiday list"). New users get the demo
+// password 'rodic123' unless a password is supplied — demo only, same
+// as every seeded account (see auth.js).
+router.post('/users', async (req, res, next) => {
+  try {
+    const { name, email, role, company_id, password } = req.body;
+    if (!name || !email || !role) {
+      return res.status(400).json({ error: 'name, email and role are required' });
+    }
+    if (!['contractor', 'officer_l1', 'officer_l2', 'officer_l3', 'admin'].includes(role)) {
+      return res.status(400).json({ error: `Unknown role: ${role}` });
+    }
+    if (role === 'contractor' && !company_id) {
+      return res.status(400).json({ error: 'contractors need a company_id' });
+    }
+    const { rows: [u] } = await pool.query(
+      `INSERT INTO users (name, email, role, company_id, password_hash)
+       VALUES ($1, $2, $3, $4, $5)
+       RETURNING id, name, email, role, company_id`,
+      [name, email, role, company_id || null, hashPassword(password || 'rodic123')]
+    );
+    res.status(201).json(u);
+  } catch (err) {
+    if (err.code === '23505') {
+      return res.status(409).json({ error: 'A user with this email already exists' });
+    }
+    next(err);
+  }
+});
+
 router.get('/packages', async (req, res, next) => {
   try {
     const { rows } = await pool.query('SELECT * FROM packages ORDER BY code');
     res.json(rows);
   } catch (err) { next(err); }
+});
+
+// Admin manages packages: code (e.g. PKG-4) + name. Duplicate codes 409.
+router.post('/packages', async (req, res, next) => {
+  try {
+    const { code, name } = req.body;
+    if (!code || !name) {
+      return res.status(400).json({ error: 'code and name are required' });
+    }
+    const { rows: [p] } = await pool.query(
+      'INSERT INTO packages (code, name) VALUES ($1, $2) RETURNING *',
+      [code, name]
+    );
+    res.status(201).json(p);
+  } catch (err) {
+    if (err.code === '23505') {
+      return res.status(409).json({ error: 'A package with this code already exists' });
+    }
+    next(err);
+  }
 });
 
 export default router;

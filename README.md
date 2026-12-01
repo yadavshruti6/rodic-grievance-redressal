@@ -16,7 +16,7 @@ an escalation happen in minutes instead of days.
 
 This project came together in a single focused build session — one overnight
 shift, start to finish. The brief landed in the evening; by the next morning
-there was a working portal, 27 passing tests, and a deployment plan. That pace
+there was a working portal, 71 backend + 17 frontend tests passing, and a deployment plan. That pace
 was only possible because the hard part was done first: before writing any UI,
 the SLA rules were pinned down on paper — what counts as a working day, when
 the clock starts, when it pauses, and exactly what "escalate" means. The
@@ -413,8 +413,8 @@ See [`docs/recording-script.md`](docs/recording-script.md). In short:
 
 The assignment PDF lists four variants and says "Rodic assigns you one"
 — but **no variant has been assigned**: no email from Rodic, no
-allocation in any project document. **No variant behaviour is
-implemented.** Instead, all four are built as a single configurable
+allocation in any project document. **No variant is active by default.**
+Instead, all four are built as a single configurable
 switch so any one of them can be turned on later without restructuring:
 
 - **A — Amount over Rs 25 lakh skips Level 1, starts at Level 2.**

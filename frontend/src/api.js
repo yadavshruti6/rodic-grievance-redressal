@@ -6,6 +6,16 @@
 // does not, so the optional chain keeps this module importable there.
 const API_URL = import.meta.env?.VITE_API_URL || '';
 
+/**
+ * Absolute URL for a path. File downloads (PDF/Excel/attachments) bypass
+ * `api()` because they need a raw fetch for the blob — they used to use
+ * relative `/api/...` URLs, which work in local dev (Vite proxy) but on
+ * Vercel hit the SPA rewrite (vercel.json sends every path to
+ * /index.html) and returned HTML instead of the file. Always build
+ * download URLs with this helper.
+ */
+export const apiUrl = (path) => `${API_URL}${path}`;
+
 let token = localStorage.getItem('rodic_token') || null;
 
 /** Last `Date` response header seen from the API — the server's own clock

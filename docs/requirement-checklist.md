@@ -21,7 +21,7 @@ Anything not yet proven is marked honestly below.
 - **Rule:** L1 acknowledge 2 working days, resolve 7; L2/L3 resolve 5 each.
   Skip Sundays, 2nd + 4th Saturdays, DB holidays. Raised after 18:00 counts
   from the next working day.
-- **Evidence:** `tests/workingDays.test.js` (part of 27/27 passing) covers
+- **Evidence:** `tests/workingDays.test.js` (part of 71 backend tests passing) covers
   after-18:00 rollover, Sundays, 2nd/4th Saturdays and holidays. Live:
   raised Fri 2026-12-04 17:00 IST (Mon 2026-12-07 is a seeded holiday) →
   SLA start Fri 2026-12-04, ack Tue 2026-12-08 18:00 IST, resolve Tue

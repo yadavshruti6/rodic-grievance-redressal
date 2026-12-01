@@ -75,6 +75,27 @@ async function audit(client, grievanceId, actorId, action, field, oldValue, newV
 }
 
 /** Scope filter for list/detail: contractors see only their company. */
+/** Categories from the assignment PDF (schema.sql CHECK mirrors this list). */
+const CATEGORIES = [
+  'payment_delay', 'rfi_inspection_delay', 'drawing_approval_delay',
+  'land_site_hindrance', 'utility_shifting', 'extension_of_time', 'other',
+];
+
+/**
+ * May this officer touch a grievance's notes/attachments? Officers may
+ * only act on grievances currently assigned to them or handled by them
+ * at an earlier level (same rule as scopeClause for reads); admins may
+ * act on any. Contractors are checked separately (company scope).
+ */
+function officerCanAccess(g, user) {
+  if (user.role === 'admin') return true;
+  if (user.role !== 'officer_l1' && user.role !== 'officer_l2' && user.role !== 'officer_l3') return false;
+  return g.current_officer_id === user.id
+    || g.level1_officer_id === user.id
+    || g.level2_officer_id === user.id
+    || g.level3_officer_id === user.id;
+}
+
 function scopeClause(user, params) {
   if (user.role === 'contractor') {
     params.push(user.company_id);
@@ -287,6 +308,26 @@ router.post('/', requireAuth, async (req, res, next) => {
     const { package_id, category, subject, description, amount_involved, related_reference, link_to, confirm_duplicate } = req.body;
     if (!package_id || !category || !subject || !description) {
       return res.status(400).json({ error: 'package_id, category, subject and description are required' });
+    }
+    // Validate inputs here (400) instead of letting the DB reject them
+    // with a 500: unknown category, unknown package, a non-numeric
+    // amount, or a bogus link_to used to surface as a bare 500.
+    if (!CATEGORIES.includes(category)) {
+      return res.status(400).json({ error: `Unknown category: ${category}` });
+    }
+    const { rows: [pkg] } = await pool.query('SELECT id FROM packages WHERE id = $1', [Number(package_id)]);
+    if (!pkg) return res.status(400).json({ error: 'Package not found' });
+    if (amount_involved !== undefined && amount_involved !== null && amount_involved !== ''
+        && (!Number.isFinite(Number(amount_involved)) || Number(amount_involved) < 0)) {
+      return res.status(400).json({ error: 'amount_involved must be a number of 0 or more' });
+    }
+    if (link_to !== undefined && link_to !== null && link_to !== '') {
+      const { rows: [linked] } = await pool.query(
+        'SELECT id, company_id, category FROM grievances WHERE id = $1', [Number(link_to)]);
+      if (!linked) return res.status(400).json({ error: 'Linked grievance not found' });
+      if (linked.company_id !== req.user.company_id || linked.category !== category) {
+        return res.status(400).json({ error: 'Linked grievance must be from your company and the same category' });
+      }
     }
     // Defect 1: warn/block BEFORE creating. If a duplicate exists and
     // the caller has not confirmed (confirm_duplicate) or linked to it
@@ -612,8 +653,20 @@ router.post('/:id/status', requireAuth, async (req, res, next) => {
         });
         return null;
       }
+      // The assignment says L1 "resolves with a written reply": a
+      // resolution without one is rejected. Checked AFTER canTransition
+      // so an invalid transition still reports "Cannot move".
+      if (to === 'Resolved' && (!reply || !String(reply).trim())) {
+        res.status(400).json({ error: 'A written reply is required to resolve a grievance' });
+        return null;
+      }
 
       const from = g.status;
+      // A dispute lands the grievance in the 'Reopened' state (PDF status
+      // flow) instead of jumping straight back to 'Under review'; the
+      // officer then moves Reopened → Under review (TRANSITIONS in
+      // services/sla.js). `actualTo` is the status actually written.
+      let actualTo = to;
       const sets = ['status = $2', 'updated_at = $3'];
       const params = [g.id, to, now];
       let p = 4;
@@ -659,6 +712,8 @@ router.post('/:id/status', requireAuth, async (req, res, next) => {
           });
           return null;
         }
+        actualTo = 'Reopened';
+        params[1] = 'Reopened';
         // VARIANT-DEPENDENT (variant C) — inactive until Rodic confirms
         // A/B/C/D: a second dispute goes straight to Level 3 with a
         // 3-working-day deadline instead of reopening. reopenPolicy()
@@ -671,7 +726,7 @@ router.post('/:id/status', requireAuth, async (req, res, next) => {
             'level = 3', `current_officer_id = $${p++}`, `resolve_deadline = $${p++}`);
           params.push(g.level3_officer_id,
             computeDeadline(istDateKey(now), policy.deadlineDays, holidays));
-          await audit(client, g.id, req.user.id, 'reopen', 'status', 'Resolved', 'Under review');
+          await audit(client, g.id, req.user.id, 'reopen', 'status', 'Resolved', 'Reopened');
           await audit(client, g.id, req.user.id, 'reopen', 'level', String(g.level), '3');
         } else {
           sets.push('resolved_at = NULL', 'resolved_reply = NULL',
@@ -680,25 +735,34 @@ router.post('/:id/status', requireAuth, async (req, res, next) => {
           // Fresh 7-working-day resolve window from the reopen date.
           const { resolve } = initialDeadlines(now, holidays);
           params.push(resolve);
-          await audit(client, g.id, req.user.id, 'reopen', 'status', 'Resolved', 'Under review');
+          await audit(client, g.id, req.user.id, 'reopen', 'status', 'Resolved', 'Reopened');
         }
       }
 
       await client.query(
         `UPDATE grievances SET ${sets.join(', ')} WHERE id = $1`, params
       );
-      await audit(client, g.id, req.user.id, 'status_change', 'status', from, to);
-      const recipients = req.user.role === 'contractor'
-        ? [g.current_officer_id]
-        : [g.raised_by_id, g.current_officer_id];
-      // Defect 3: admins are notified of every status change too (the
-      // Notifications page promises this). The assigned officer is
-      // already in `recipients` via current_officer_id.
-      await notify(client, [...recipients, ...(await adminIds(client))], g.id, 'status_change',
-        `Grievance ${g.number}: ${from} → ${to}`,
-        `${req.user.name} moved ${g.number} from ${from} to ${to}.` +
-        (reason ? ` Reason: ${reason}` : '') + (reply ? ` Reply: ${reply}` : ''),
-        idemKey);
+      await audit(client, g.id, req.user.id, 'status_change', 'status', from, actualTo);
+      // The officer's free-text `reason` is internal: it is NOT stored on
+      // the grievance, so it must never reach the contractor through a
+      // notification. Two bodies: the contractor gets the move + the
+      // (contractor-facing) reply only; officers/admins get the reason too.
+      // `reply` is the resolution text the contractor already sees in the
+      // detail view, so it is safe in both bodies.
+      const title = `Grievance ${g.number}: ${from} → ${actualTo}`;
+      const staffBody = `${req.user.name} moved ${g.number} from ${from} to ${actualTo}.` +
+        (reason ? ` Reason: ${reason}` : '') + (reply ? ` Reply: ${reply}` : '');
+      const contractorBody = `${req.user.name} moved ${g.number} from ${from} to ${actualTo}.` +
+        (reply ? ` Reply: ${reply}` : '');
+      const staffIds = [g.current_officer_id];
+      const contractorIds = req.user.role === 'contractor' ? [] : [g.raised_by_id];
+      const adminIdsList = await adminIds(client);
+      // Audience-suffixed keys keep the request-level Idempotency-Key
+      // replay check working (it matches on grievance + target + header).
+      if (contractorIds.length) {
+        await notify(client, contractorIds, g.id, 'status_change', title, contractorBody, `${idemKey}:contractor`);
+      }
+      await notify(client, [...staffIds, ...adminIdsList], g.id, 'status_change', title, staffBody, `${idemKey}:staff`);
       const fresh = await loadGrievance(client, g.id);
       return fresh;
     });
@@ -767,13 +831,20 @@ router.post('/:id/notes', requireAuth, async (req, res, next) => {
     if (is_internal && req.user.role === 'contractor') {
       return res.status(403).json({ error: 'Contractors cannot add internal notes' });
     }
+    const id = await resolveGrievanceId(pool, req.params.id);
+    if (id === null) return res.status(404).json({ error: 'Grievance not found' });
     const { rows } = await pool.query(
-      `SELECT * FROM grievances WHERE id = $1`, [Number(req.params.id)]
+      `SELECT * FROM grievances WHERE id = $1`, [id]
     );
     const g = rows[0];
     if (!g) return res.status(404).json({ error: 'Grievance not found' });
     if (req.user.role === 'contractor' && g.company_id !== req.user.company_id) {
       return res.status(403).json({ error: 'Not your grievance' });
+    }
+    // Officers may only add notes to grievances assigned to them or
+    // handled by them at an earlier level (same rule as reads).
+    if (!officerCanAccess(g, req.user) && req.user.role !== 'contractor') {
+      return res.status(403).json({ error: 'This grievance is not assigned to you' });
     }
     const { rows: [note] } = await pool.query(
       `INSERT INTO notes (grievance_id, author_id, body, is_internal)
@@ -807,6 +878,12 @@ router.post('/:id/attachments', requireAuth, upload.single('file'), async (req, 
       fs.unlinkSync(req.file.path);
       return res.status(403).json({ error: 'Not your grievance' });
     }
+    // Officers may only attach files to grievances assigned to them or
+    // handled by them at an earlier level (same rule as reads).
+    if (!officerCanAccess(g, req.user) && req.user.role !== 'contractor') {
+      fs.unlinkSync(req.file.path);
+      return res.status(403).json({ error: 'This grievance is not assigned to you' });
+    }
     const { rows: [att] } = await pool.query(
       `INSERT INTO attachments (grievance_id, uploader_id, filename, stored_name, mime_type, size_bytes, is_internal)
        VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING *`,
@@ -820,7 +897,8 @@ router.get('/attachments/:attId/download', requireAuth, async (req, res, next) =
   try {
     if (!/^\d+$/.test(req.params.attId)) return res.status(404).json({ error: 'Attachment not found' });
     const { rows } = await pool.query(
-      `SELECT a.*, g.company_id FROM attachments a
+      `SELECT a.*, g.company_id, g.current_officer_id, g.level1_officer_id,
+              g.level2_officer_id, g.level3_officer_id FROM attachments a
         JOIN grievances g ON g.id = a.grievance_id WHERE a.id = $1`,
       [Number(req.params.attId)]
     );
@@ -830,6 +908,11 @@ router.get('/attachments/:attId/download', requireAuth, async (req, res, next) =
     // even with the direct URL, and never another company's files.
     if (req.user.role === 'contractor' &&
         (att.is_internal || att.company_id !== req.user.company_id)) {
+      return res.status(403).json({ error: 'Not allowed' });
+    }
+    // Officers may only download files from grievances assigned to them
+    // or handled by them at an earlier level (same rule as reads).
+    if (!officerCanAccess(att, req.user) && req.user.role !== 'contractor') {
       return res.status(403).json({ error: 'Not allowed' });
     }
     const filePath = path.join(UPLOAD_DIR, att.stored_name);

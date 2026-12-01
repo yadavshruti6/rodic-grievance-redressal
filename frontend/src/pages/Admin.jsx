@@ -45,6 +45,7 @@ export default function Admin() {
   const [holidays, setHolidays] = useState([]);
   const [users, setUsers] = useState([]);
   const [packages, setPackages] = useState([]);
+  const [companies, setCompanies] = useState([]);
   const [clock, setClock] = useState(null);
   // Gap (c): the outbox list/retry endpoints exist, but there was no
   // Outbox tab in this UI. Read-only list + one "retry pass" button.
@@ -52,6 +53,8 @@ export default function Admin() {
 
   const [ruleForm, setRuleForm] = useState({ category: '', package_id: '', level1_officer_id: '', level2_officer_id: '', level3_officer_id: '' });
   const [holForm, setHolForm] = useState({ day: '', label: '' });
+  const [userForm, setUserForm] = useState({ name: '', email: '', role: '', company_id: '' });
+  const [pkgForm, setPkgForm] = useState({ code: '', name: '' });
   const [clockForm, setClockForm] = useState({ enabled: false, value: '' });
   const [busy, setBusy] = useState(false);
   // Defect 17, fixed 1 Dec 2026: the server's current time used to come
@@ -65,7 +68,10 @@ export default function Admin() {
 
   const applyClockResponse = useCallback((c) => {
     setClock(c);
-    setClockForm({ enabled: !!c.enabled, value: c.value ? c.value.slice(0, 16) : '' });
+    // The stored value is an ISO timestamp; show it as IST wall time in
+    // the datetime-local input (fix pass 6: slicing the UTC string showed
+    // UTC hours labelled IST, and saving re-parsed it as browser-local).
+    setClockForm({ enabled: !!c.enabled, value: c.value ? toDateTimeLocalIST(new Date(c.value)) : '' });
     setServerTime(c.server_now ? new Date(c.server_now) : getLastServerTime());
     setEffectiveNow(c.effective_now ? new Date(c.effective_now) : null);
   }, []);
@@ -80,15 +86,16 @@ export default function Admin() {
     setLoading(true);
     setError('');
     try {
-      const [r, h, u, p, c, o] = await Promise.all([
+      const [r, h, u, p, c, o, co] = await Promise.all([
         api('/api/admin/routing'),
         api('/api/admin/holidays'),
         api('/api/admin/users'),
         api('/api/packages'),
         api('/api/admin/test-clock'),
         api('/api/admin/outbox'),
+        api('/api/admin/companies'),
       ]);
-      setRules(r); setHolidays(h); setUsers(u); setPackages(p);
+      setRules(r); setHolidays(h); setUsers(u); setPackages(p); setCompanies(co);
       applyClockResponse(c);
       setOutbox(o);
     } catch (err) {
@@ -151,6 +158,40 @@ export default function Admin() {
     } catch (err) { setError(err.message); } finally { setBusy(false); }
   };
 
+  // Fix pass 6: the Admin screen could only READ users and packages — the
+  // assignment says Admin "manages users, packages, the routing table and
+  // the holiday list". New users get the demo password rodic123 (same as
+  // every seeded account); change it before any real use.
+  const addUser = async (e) => {
+    e.preventDefault();
+    setBusy(true); setError(''); setNotice('');
+    try {
+      const created = await api('/api/admin/users', {
+        method: 'POST',
+        body: {
+          name: userForm.name.trim(),
+          email: userForm.email.trim(),
+          role: userForm.role,
+          company_id: userForm.company_id ? Number(userForm.company_id) : undefined,
+        },
+      });
+      setUsers((prev) => [...prev, { ...created, company: companies.find((c) => c.id === created.company_id)?.name || null }].sort((a, b) => String(a.name).localeCompare(String(b.name))));
+      setUserForm({ name: '', email: '', role: '', company_id: '' });
+      setNotice(`User ${created.name} added (demo password rodic123).`);
+    } catch (err) { setError(err.message); } finally { setBusy(false); }
+  };
+
+  const addPackage = async (e) => {
+    e.preventDefault();
+    setBusy(true); setError(''); setNotice('');
+    try {
+      const created = await api('/api/admin/packages', { method: 'POST', body: pkgForm });
+      setPackages((prev) => [...prev, created].sort((a, b) => String(a.code).localeCompare(String(b.code))));
+      setPkgForm({ code: '', name: '' });
+      setNotice(`Package ${created.code} added.`);
+    } catch (err) { setError(err.message); } finally { setBusy(false); }
+  };
+
   // Defect 16 (paste): native date inputs reject pasted text that is not
   // already ISO in some browsers. Accept a pasted date in ISO or Indian
   // DD/MM/YYYY form and normalise it into the input instead of blocking it.
@@ -166,7 +207,10 @@ export default function Admin() {
     e.preventDefault();
     setBusy(true); setError(''); setNotice('');
     try {
-      const value = clockForm.enabled && clockForm.value ? new Date(clockForm.value).toISOString() : null;
+      // The input is IST wall time (labelled IST): parse it as IST, not
+      // browser-local time (fix pass 6 — the old code shifted the instant
+      // by the browser's UTC offset outside IST).
+      const value = clockForm.enabled && clockForm.value ? new Date(`${clockForm.value}:00+05:30`).toISOString() : null;
       const updated = await api('/api/admin/test-clock', {
         method: 'POST',
         body: { enabled: clockForm.enabled, value },
@@ -231,7 +275,7 @@ export default function Admin() {
           ['holidays', 'Holidays'],
           ['clock', 'Test clock'],
           ['outbox', 'Outbox'],
-          ['users', 'Users'],
+          ['users', 'Users & packages'],
         ].map(([key, label]) => (
           <button key={key} role="tab" className={tab === key ? 'active' : ''} onClick={() => setTab(key)}>{label}</button>
         ))}
@@ -354,6 +398,8 @@ export default function Admin() {
           <p className="sub">
             Move the server clock forward to verify SLA expiry and escalation without waiting days.
             Every deadline and every sweep uses this time while it is enabled.
+            On the live (production) deployment the test clock is disabled — run the panel scenario
+            on the local / Docker deployment instead.
           </p>
           {/* Defect 17, fixed 1 Dec 2026: the current server time and the
               effective time in use are now always shown. Both come from
@@ -467,6 +513,70 @@ export default function Admin() {
               </tbody>
             </table>
           </div>
+          <h3 style={{ marginTop: 22 }}>Add a user</h3>
+          <form onSubmit={addUser}>
+            <div className="row">
+              <div>
+                <label htmlFor="u-name">Name</label>
+                <input id="u-name" value={userForm.name} onChange={(e) => setUserForm({ ...userForm, name: e.target.value })} placeholder="e.g. Priya Sharma" required />
+              </div>
+              <div>
+                <label htmlFor="u-email">Email</label>
+                <input id="u-email" type="email" value={userForm.email} onChange={(e) => setUserForm({ ...userForm, email: e.target.value })} placeholder="name@example.com" required />
+              </div>
+            </div>
+            <div className="row">
+              <div>
+                <label htmlFor="u-role">Role</label>
+                <select id="u-role" value={userForm.role} onChange={(e) => setUserForm({ ...userForm, role: e.target.value })} required>
+                  <option value="">Select a role…</option>
+                  <option value="contractor">Contractor</option>
+                  <option value="officer_l1">Officer · Level 1</option>
+                  <option value="officer_l2">Officer · Level 2</option>
+                  <option value="officer_l3">Officer · Level 3</option>
+                  <option value="admin">Admin</option>
+                </select>
+              </div>
+              <div>
+                <label htmlFor="u-company">Company {userForm.role === 'contractor' ? '(required for contractors)' : '(optional)'}</label>
+                <select id="u-company" value={userForm.company_id} onChange={(e) => setUserForm({ ...userForm, company_id: e.target.value })} required={userForm.role === 'contractor'}>
+                  <option value="">Select a company…</option>
+                  {companies.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
+                </select>
+              </div>
+            </div>
+            <div className="btn-row">
+              <button className="btn" type="submit" disabled={busy}>Add user</button>
+            </div>
+            <p className="muted" style={{ marginTop: 8 }}>New users get the demo password <code>rodic123</code>.</p>
+          </form>
+          <h3 style={{ marginTop: 22 }}>Packages</h3>
+          <div className="table-wrap">
+            <table>
+              <thead><tr><th>Code</th><th>Name</th></tr></thead>
+              <tbody>
+                {packages.map((p) => (
+                  <tr key={p.id}><td>{p.code}</td><td>{p.name}</td></tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+          <h3 style={{ marginTop: 22 }}>Add a package</h3>
+          <form onSubmit={addPackage}>
+            <div className="row">
+              <div>
+                <label htmlFor="p-code">Code</label>
+                <input id="p-code" value={pkgForm.code} onChange={(e) => setPkgForm({ ...pkgForm, code: e.target.value })} placeholder="e.g. PKG-4" required />
+              </div>
+              <div>
+                <label htmlFor="p-name">Name</label>
+                <input id="p-name" value={pkgForm.name} onChange={(e) => setPkgForm({ ...pkgForm, name: e.target.value })} placeholder="e.g. Package 4 — Eastern bypass" required />
+              </div>
+            </div>
+            <div className="btn-row">
+              <button className="btn" type="submit" disabled={busy}>Add package</button>
+            </div>
+          </form>
         </div>
       )}
     </>

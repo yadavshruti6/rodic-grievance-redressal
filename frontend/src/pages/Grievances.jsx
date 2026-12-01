@@ -1,5 +1,5 @@
 import { useEffect, useState, useCallback, useRef } from 'react';
-import { cachedApi, fmtDay, getToken, CATEGORIES, STATUSES } from '../api.js';
+import { cachedApi, fmtDay, getToken, apiUrl, CATEGORIES, STATUSES } from '../api.js';
 import { Spinner, EmptyState, StatusBadge, LevelBadge, CategoryLabel } from '../components.jsx';
 
 const AGE_BUCKETS = {
@@ -81,7 +81,7 @@ export default function Grievances({ user, preset, onOpen, onNew }) {
   // Stretch (1 Dec 2026): Excel register export — public fields only.
   const exportRegister = async () => {
     try {
-      const res = await fetch('/api/grievances/export.xlsx', {
+      const res = await fetch(apiUrl('/api/grievances/export.xlsx'), {
         headers: { Authorization: `Bearer ${getToken()}` },
       });
       if (!res.ok) throw new Error(`Export failed (${res.status})`);

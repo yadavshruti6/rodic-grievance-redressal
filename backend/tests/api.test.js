@@ -391,9 +391,14 @@ describe('grievance API', () => {
     r = await api(`/api/grievances/${grievanceId}/status`, json('POST', contractorToken, { to: 'Under review' }));
     await expectStatus(r, 200, 'first dispute (core)');
     let g = await r.json();
-    assert.equal(g.status, 'Under review');
+    assert.equal(g.status, 'Reopened', 'a dispute lands in the Reopened state, not straight back to Under review');
     assert.equal(g.level, 1, 'first dispute reopens at the same level');
     assert.equal(g.reopened_count, 1);
+    // The officer then picks the reopened case back up.
+    r = await api(`/api/grievances/${grievanceId}/status`, json('POST', officer, { to: 'Under review' }));
+    await expectStatus(r, 200, 'officer resumes a reopened grievance');
+    g = await r.json();
+    assert.equal(g.status, 'Under review');
 
     // Second dispute with variant C active: straight to Level 3.
     r = await api(`/api/grievances/${grievanceId}/status`, json('POST', officer, { to: 'Resolved', reply: 'Paid again.' }));
@@ -403,7 +408,7 @@ describe('grievance API', () => {
       r = await api(`/api/grievances/${grievanceId}/status`, json('POST', contractorToken, { to: 'Under review' }));
       await expectStatus(r, 200, 'second dispute (variant C)');
       g = await r.json();
-      assert.equal(g.status, 'Under review');
+      assert.equal(g.status, 'Reopened', 'a second dispute also lands in Reopened, at Level 3');
       assert.equal(g.level, 3, 'variant C: second dispute goes straight to Level 3');
       assert.equal(g.current_officer_id, ids.l3);
       assert.equal(g.reopened_count, 2);
@@ -502,9 +507,13 @@ describe('grievance API', () => {
 
   it('lets the raising contractor rate a Closed grievance once, 1-5', async () => {
     // The shared grievance is Under review at Level 3 after the variant C
-    // test — only its CURRENT officer (L3) may resolve it.
+    // test — only its CURRENT officer (L3) may resolve it. The variant C
+    // test left the shared grievance Reopened at Level 3, so L3 resumes it
+    // (Reopened → Under review) before resolving.
     const l3 = await login('l3@test.demo');
-    let r = await api(`/api/grievances/${grievanceId}/status`, json('POST', l3, { to: 'Resolved', reply: 'Paid in full.' }));
+    let r = await api(`/api/grievances/${grievanceId}/status`, json('POST', l3, { to: 'Under review' }));
+    await expectStatus(r, 200, 'l3 resumes the reopened grievance');
+    r = await api(`/api/grievances/${grievanceId}/status`, json('POST', l3, { to: 'Resolved', reply: 'Paid in full.' }));
     await expectStatus(r, 200, 'resolve for rating');
     r = await api(`/api/grievances/${grievanceId}/status`, json('POST', contractorToken, { to: 'Closed' }));
     await expectStatus(r, 200, 'contractor closes');
@@ -523,5 +532,152 @@ describe('grievance API', () => {
     assert.equal(r.status, 400);
     r = await api(`/api/grievances/${grievanceId}/satisfaction`, json('POST', l3, { rating: 5 }));
     assert.equal(r.status, 403);
+  });
+
+  it('requires a written reply to resolve, and reopens to the Reopened state', async () => {
+    const l1 = await login('l1@test.demo');
+    let r = await api('/api/grievances', json('POST', contractorToken, {
+      package_id: ids.package,
+      category: 'payment_delay',
+      subject: 'Cement bags delivered are of the wrong grade',
+      description: 'The delivered cement grade does not match the order.',
+    }));
+    await expectStatus(r, 201, 'create fresh grievance');
+    const fresh = await r.json();
+    r = await api(`/api/grievances/${fresh.id}/status`, json('POST', l1, { to: 'Acknowledged' }));
+    await expectStatus(r, 200, 'acknowledge');
+    // Resolving with no reply (or a blank one) is rejected.
+    r = await api(`/api/grievances/${fresh.id}/status`, json('POST', l1, { to: 'Resolved' }));
+    assert.equal(r.status, 400);
+    assert.match((await r.json()).error, /written reply/);
+    r = await api(`/api/grievances/${fresh.id}/status`, json('POST', l1, { to: 'Resolved', reply: '  ' }));
+    assert.equal(r.status, 400);
+    r = await api(`/api/grievances/${fresh.id}/status`, json('POST', l1, { to: 'Resolved', reply: 'Released in full.' }));
+    await expectStatus(r, 200, 'resolve with a written reply');
+    // A dispute lands in Reopened (not straight back to Under review);
+    // the officer then resumes it.
+    r = await api(`/api/grievances/${fresh.id}/status`, json('POST', contractorToken, { to: 'Under review' }));
+    await expectStatus(r, 200, 'contractor disputes');
+    let g = await r.json();
+    assert.equal(g.status, 'Reopened');
+    assert.equal(g.reopened_count, 1);
+    r = await api(`/api/grievances/${fresh.id}/status`, json('POST', l1, { to: 'Under review' }));
+    await expectStatus(r, 200, 'officer resumes a reopened grievance');
+    g = await r.json();
+    assert.equal(g.status, 'Under review');
+  });
+
+  it('rejects invalid create inputs with 400, not 500', async () => {
+    const base = {
+      package_id: ids.package, category: 'payment_delay',
+      subject: 'A brand new billing complaint', description: 'Details here.',
+    };
+    let r = await api('/api/grievances', json('POST', contractorToken, { ...base, category: 'not_a_category' }));
+    assert.equal(r.status, 400);
+    r = await api('/api/grievances', json('POST', contractorToken, { ...base, package_id: 99999 }));
+    assert.equal(r.status, 400);
+    r = await api('/api/grievances', json('POST', contractorToken, { ...base, amount_involved: 'abc' }));
+    assert.equal(r.status, 400);
+    r = await api('/api/grievances', json('POST', contractorToken, { ...base, amount_involved: -5 }));
+    assert.equal(r.status, 400);
+    r = await api('/api/grievances', json('POST', contractorToken, { ...base, link_to: 99999 }));
+    assert.equal(r.status, 400);
+    // A valid link (same company + category) creates normally.
+    r = await api('/api/grievances', json('POST', contractorToken, { ...base, link_to: grievanceId }));
+    await expectStatus(r, 201, 'create with a valid link_to');
+  });
+
+  it('admin can add users and packages; an unassigned officer cannot touch a grievance', async () => {
+    const admin = await login('admin@test.demo');
+    // Users: create, duplicate email, bad role, contractor without company.
+    let r = await api('/api/admin/users', json('POST', admin, {
+      name: 'Outsider Officer', email: 'outsider@test.demo', role: 'officer_l1',
+    }));
+    await expectStatus(r, 201, 'admin adds a user');
+    const outsider = await r.json();
+    assert.equal(outsider.email, 'outsider@test.demo');
+    r = await api('/api/admin/users', json('POST', admin, {
+      name: 'Dupe', email: 'outsider@test.demo', role: 'officer_l1',
+    }));
+    assert.equal(r.status, 409);
+    r = await api('/api/admin/users', json('POST', admin, {
+      name: 'Bad', email: 'bad@test.demo', role: 'superuser',
+    }));
+    assert.equal(r.status, 400);
+    r = await api('/api/admin/users', json('POST', admin, {
+      name: 'NoCo', email: 'noco@test.demo', role: 'contractor',
+    }));
+    assert.equal(r.status, 400);
+    // A non-admin cannot add users.
+    r = await api('/api/admin/users', json('POST', contractorToken, {
+      name: 'Nope', email: 'nope@test.demo', role: 'officer_l1',
+    }));
+    assert.equal(r.status, 403);
+    // Packages: create + duplicate code.
+    r = await api('/api/admin/packages', json('POST', admin, { code: 'PKG-T2', name: 'Second Test Package' }));
+    await expectStatus(r, 201, 'admin adds a package');
+    r = await api('/api/admin/packages', json('POST', admin, { code: 'PKG-T2', name: 'Again' }));
+    assert.equal(r.status, 409);
+    // The new officer is not assigned to any grievance: notes 403 on a
+    // fresh grievance whose Level 1 officer is L1.
+    const outsiderToken = await login('outsider@test.demo');
+    let fr = await api('/api/grievances', json('POST', contractorToken, {
+      package_id: ids.package,
+      category: 'payment_delay',
+      subject: 'Price escalation claim for steel reinforcement',
+      description: 'Claim for the steel price increase.',
+    }));
+    await expectStatus(fr, 201, 'create fresh grievance for the scope test');
+    const fresh = await fr.json();
+    r = await api(`/api/grievances/${fresh.id}/notes`, json('POST', outsiderToken, { body: 'Snooping.' }));
+    assert.equal(r.status, 403);
+    // The assigned officer CAN add a note (positive control).
+    const l1 = await login('l1@test.demo');
+    r = await api(`/api/grievances/${fresh.id}/notes`, json('POST', l1, { body: 'Assigned officer note.' }));
+    await expectStatus(r, 201, 'assigned officer adds a note');
+  });
+
+  it('never sends the officer reason to the contractor in notifications', async () => {
+    const admin = await login('admin@test.demo');
+    const l1 = await login('l1@test.demo');
+    let r = await api('/api/grievances', json('POST', contractorToken, {
+      package_id: ids.package,
+      category: 'payment_delay',
+      subject: 'Mobilisation advance not released',
+      description: 'Advance has not been released.',
+    }));
+    await expectStatus(r, 201, 'create fresh grievance');
+    const fresh = await r.json();
+    r = await api(`/api/grievances/${fresh.id}/status`, json('POST', l1, {
+      to: 'Acknowledged', reason: 'INTERNAL REASON XYZ — do not share',
+    }));
+    await expectStatus(r, 200, 'acknowledge with an internal reason');
+    const list = async (token) => {
+      const res = await api('/api/notifications', json('GET', token));
+      await expectStatus(res, 200, 'list notifications');
+      return res.json();
+    };
+    const contractorRows = (await list(contractorToken))
+      .filter((n) => n.grievance_number === fresh.number && n.kind === 'status_change');
+    assert.ok(contractorRows.length >= 1, 'contractor should have a status-change notification');
+    assert.ok(contractorRows.every((n) => !n.body.includes('INTERNAL REASON XYZ')),
+      'contractor notification must not contain the internal reason');
+    const adminRows = (await list(admin))
+      .filter((n) => n.grievance_number === fresh.number && n.kind === 'status_change');
+    assert.ok(adminRows.some((n) => n.body.includes('INTERNAL REASON XYZ')),
+      'staff notification keeps the reason for officers/admins');
+  });
+
+  it('refuses the test clock in production mode instead of silently ignoring it', async () => {
+    const admin = await login('admin@test.demo');
+    const prev = process.env.NODE_ENV;
+    process.env.NODE_ENV = 'production';
+    try {
+      const r = await api('/api/admin/test-clock', json('POST', admin, { enabled: true, value: '2026-12-20T11:30:00.000Z' }));
+      assert.equal(r.status, 400);
+      assert.match((await r.json()).error, /disabled in production/);
+    } finally {
+      process.env.NODE_ENV = prev;
+    }
   });
 });

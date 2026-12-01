@@ -28,6 +28,7 @@ export default function NewGrievance({ user, onCreated }) {
   const [dupBlocked, setDupBlocked] = useState(false);
   const [confirmNew, setConfirmNew] = useState(false);
   const [linkChoice, setLinkChoice] = useState('');
+  const [files, setFiles] = useState([]);
   const liveDupRef = useRef(null);
   liveDupRef.current = liveDup;
 
@@ -84,6 +85,23 @@ export default function NewGrievance({ user, onCreated }) {
           confirm_duplicate: forceNew ? true : undefined,
         },
       });
+      // Fix pass 6: the assignment's contractor flow includes attachments
+      // when raising; the form used to have no file input. Upload each
+      // chosen file to the created grievance (public, not internal). A
+      // failed upload does not lose the grievance — it is reported and
+      // the file can be added from the detail page.
+      let uploadFailed = false;
+      for (const f of files) {
+        const form = new FormData();
+        form.append('file', f);
+        form.append('is_internal', 'false');
+        try {
+          await api(`/api/grievances/${created.id}/attachments`, { method: 'POST', form });
+        } catch {
+          uploadFailed = true;
+        }
+      }
+      if (uploadFailed) setError('Grievance created, but an attachment failed to upload — add it from the detail page.');
       if (created.duplicate_warning && !link && !linkTo && !forceNew) {
         // The grievance was already created, so do NOT navigate away and
         // lose this warning (the old code called onCreated immediately).
@@ -240,6 +258,12 @@ export default function NewGrievance({ user, onCreated }) {
               <input id="ref" value={reference} onChange={(e) => setReference(e.target.value)}
                 placeholder="e.g. RA Bill 12 / RFI-104" />
             </div>
+          </div>
+
+          <div>
+            <label htmlFor="files">Attachments (optional — bill, RFI, photos)</label>
+            <input id="files" type="file" multiple onChange={(e) => setFiles([...(e.target.files || [])])} />
+            {files.length > 0 && <p className="muted" style={{ margin: '4px 0 0' }}>{files.length} file(s) selected — uploaded with the grievance.</p>}
           </div>
 
           {(dup || liveDup?.length > 0) && (
