@@ -63,11 +63,17 @@ async function adminIds(client) {
 }
 
 /**
- * One sweep pass. Returns { escalated, breached, autoClosed, skipped }.
+ * One sweep pass. Returns { escalated, breached, autoClosed, checked, skipped }.
+ * `escalated` / `breached` / `autoClosed` are arrays of grievance numbers
+ * (the in-process scheduler and the cron log read their .length); `checked`
+ * is the number of grievances examined in this pass. Fix pass 3
+ * (1 Dec 2026): the Admin screen used to read `r.escalated` as a number
+ * and `r.checked` / `r.auto_closed` as fields that never existed, so a
+ * no-op sweep rendered "escalated, 0 checked" with no number at all.
  * `nowOverride` is used by tests to inject a fixed time.
  */
 export async function runEscalationSweep(nowOverride) {
-  const result = { escalated: [], breached: [], autoClosed: [], skipped: 0 };
+  const result = { escalated: [], breached: [], autoClosed: [], checked: 0, skipped: 0 };
 
   await withTx(async (client) => {
     // Only one sweeper at a time (per database).
@@ -91,6 +97,7 @@ export async function runEscalationSweep(nowOverride) {
            OR status = 'Resolved'
         FOR UPDATE SKIP LOCKED`
     );
+    result.checked = due.length;
 
     for (const g of due) {
       if (g.status === 'Resolved') {

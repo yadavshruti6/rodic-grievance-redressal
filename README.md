@@ -362,6 +362,24 @@ npm test
   submitted-date-range filter (IST dates); officer + date combined;
   400 on invalid values; contractor scoping still applies under filters.
 
+Frontend (new in fix pass 3, 1 Dec 2026):
+
+```bash
+cd frontend
+npm test
+```
+
+```
+ℹ pass 4
+ℹ fail 0
+```
+
+- `src/api.test.js` — GET-cache user scoping: the same user reuses the
+  cache within the TTL; switching users never serves the previous user's
+  cached dashboard figures; logout clears the cache; `invalidateCache`
+  (prefix) still works with token-namespaced keys. The two user-switch
+  tests fail against the old URL-only cache (negative control, 1 Dec 2026).
+
 Verified numbers (live run, 30 Nov 2026): raise Fri 2026-12-04 17:00 IST
 (2026-12-07 Mon is a seeded holiday) → SLA start Fri 2026-12-04, ack
 deadline Tue 2026-12-08 18:00 IST, resolve deadline Tue 2026-12-15 18:00 IST;

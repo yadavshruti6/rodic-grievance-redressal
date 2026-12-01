@@ -99,8 +99,14 @@ async function main() {
     await client.query("SELECT setval('grievance_seq', 8)");
 
     // ---- companies & users
+    // Fix pass 3 (1 Dec 2026): the Rodic staff used to have no company at
+    // all (company_id NULL), so the demo-user list and the Admin Users tab
+    // fell back to the bare word "Rodic" while contractors showed their
+    // full company names. "Rodic Consultants" is the organisation name
+    // the assignment itself uses (README title, portal header) — it is
+    // now a real company row, like the three contractor companies.
     const companyIds = {};
-    for (const name of ['Shakti Constructions Pvt Ltd', 'Narmada Infra Ltd', 'Vindhya Roadways LLP']) {
+    for (const name of ['Rodic Consultants', 'Shakti Constructions Pvt Ltd', 'Narmada Infra Ltd', 'Vindhya Roadways LLP']) {
       const { rows: [r] } = await client.query(
         'INSERT INTO companies (name) VALUES ($1) RETURNING id', [name]);
       companyIds[name] = r.id;
@@ -114,13 +120,13 @@ async function main() {
       users[email] = r.id;
       return r.id;
     };
-    await mkUser('Anita Deshmukh', 'admin@rodic.demo', 'admin');
-    await mkUser('Rajesh Kumar', 'rajesh@rodic.demo', 'officer_l1');
-    await mkUser('Meera Nair', 'meera@rodic.demo', 'officer_l1');
-    await mkUser('Arjun Singh', 'arjun@rodic.demo', 'officer_l1');
-    await mkUser('Vikram Malhotra', 'vikram@rodic.demo', 'officer_l2');
-    await mkUser('Sunita Rao', 'sunita@rodic.demo', 'officer_l2');
-    await mkUser('Devendra Prasad', 'devendra@rodic.demo', 'officer_l3');
+    await mkUser('Anita Deshmukh', 'admin@rodic.demo', 'admin', 'Rodic Consultants');
+    await mkUser('Rajesh Kumar', 'rajesh@rodic.demo', 'officer_l1', 'Rodic Consultants');
+    await mkUser('Meera Nair', 'meera@rodic.demo', 'officer_l1', 'Rodic Consultants');
+    await mkUser('Arjun Singh', 'arjun@rodic.demo', 'officer_l1', 'Rodic Consultants');
+    await mkUser('Vikram Malhotra', 'vikram@rodic.demo', 'officer_l2', 'Rodic Consultants');
+    await mkUser('Sunita Rao', 'sunita@rodic.demo', 'officer_l2', 'Rodic Consultants');
+    await mkUser('Devendra Prasad', 'devendra@rodic.demo', 'officer_l3', 'Rodic Consultants');
     await mkUser('Rohan Shakti', 'rohan@shakti.demo', 'contractor', 'Shakti Constructions Pvt Ltd');
     await mkUser('Kavita Narmada', 'kavita@narmada.demo', 'contractor', 'Narmada Infra Ltd');
     await mkUser('Imran Vindhya', 'imran@vindhya.demo', 'contractor', 'Vindhya Roadways LLP');
@@ -622,7 +628,7 @@ async function main() {
     // notify() helper. Nothing in this seed uses the seed-run time.
 
     await client.query('COMMIT');
-    console.log('[seed] seeded: 3 companies, 10 users, 3 packages, 8 holidays, 21 routing rules, 8 grievances');
+    console.log('[seed] seeded: 4 companies, 10 users, 3 packages, 8 holidays, 21 routing rules, 8 grievances');
   } catch (err) {
     await client.query('ROLLBACK');
     throw err;

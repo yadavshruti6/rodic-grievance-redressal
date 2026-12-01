@@ -204,7 +204,11 @@ tr.clickable { cursor: pointer; }
 .bucket .lbl { font-size: 12px; color: var(--muted); text-align: center; flex-shrink: 0; }
 
 /* ---------- login ---------- */
-.login { max-width: 560px; margin: 56px auto; }
+/* Fix pass 3 (1 Dec 2026): the login card used to touch the viewport
+   edges on narrow screens — the page renders outside .wrap, so the card
+   had no side breathing room at all. The 14px side padding fixes that;
+   with border-box sizing it sits inside the 560px max-width. */
+.login { max-width: 560px; margin: 56px auto; padding: 0 14px; }
 .login .card { padding: 28px 30px; box-shadow: var(--shadow-lg); }
 .login h1 { margin: 0 0 2px; font-size: 22px; }
 .demo-user {

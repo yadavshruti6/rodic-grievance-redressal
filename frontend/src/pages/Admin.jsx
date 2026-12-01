@@ -46,6 +46,9 @@ export default function Admin() {
   const [users, setUsers] = useState([]);
   const [packages, setPackages] = useState([]);
   const [clock, setClock] = useState(null);
+  // Gap (c): the outbox list/retry endpoints exist, but there was no
+  // Outbox tab in this UI. Read-only list + one "retry pass" button.
+  const [outbox, setOutbox] = useState(null);
 
   const [ruleForm, setRuleForm] = useState({ category: '', package_id: '', level1_officer_id: '', level2_officer_id: '', level3_officer_id: '' });
   const [holForm, setHolForm] = useState({ day: '', label: '' });
@@ -77,15 +80,17 @@ export default function Admin() {
     setLoading(true);
     setError('');
     try {
-      const [r, h, u, p, c] = await Promise.all([
+      const [r, h, u, p, c, o] = await Promise.all([
         api('/api/admin/routing'),
         api('/api/admin/holidays'),
         api('/api/admin/users'),
         api('/api/packages'),
         api('/api/admin/test-clock'),
+        api('/api/admin/outbox'),
       ]);
       setRules(r); setHolidays(h); setUsers(u); setPackages(p);
       applyClockResponse(c);
+      setOutbox(o);
     } catch (err) {
       setError(err.message || 'Could not load admin data');
     } finally {
@@ -177,8 +182,31 @@ export default function Admin() {
     setBusy(true); setError(''); setNotice('');
     try {
       const r = await api('/api/admin/sweep', { method: 'POST' });
-      setNotice(`Escalation sweep finished: ${r.escalated ?? 0} escalated, ${r.checked ?? 0} checked, ${r.auto_closed ?? 0} auto-closed.`);
+      // Fix pass 3 (1 Dec 2026): the sweep returns ARRAYS for escalated /
+      // autoClosed (see services/escalation.js) and a `checked` count —
+      // the old message read them as plain numbers and as fields that
+      // never existed (`auto_closed`), so a no-op sweep rendered
+      // "escalated, 0 checked" with no number before "escalated".
+      // `count()` is tolerant of both shapes so an older backend still
+      // renders a number instead of a blank.
+      const count = (v) => (Array.isArray(v) ? v.length : (v ?? 0));
+      setNotice(`Escalation sweep finished: ${count(r.escalated)} escalated, ${count(r.checked)} checked, ${count(r.autoClosed)} auto-closed.`);
       await load();
+    } catch (err) { setError(err.message); } finally { setBusy(false); }
+  };
+
+  // Gap (c): one bounded retry pass over due email rows (backoff
+  // 1m/5m/15m/1h/6h, max 5 attempts, then `failed`). No real email
+  // provider is configured in this build, so the pass reports `skipped`
+  // and leaves rows pending — the backend says so in its note, shown
+  // below. This is a pass, not a per-row retry (the endpoint is
+  // POST /api/admin/outbox/retry).
+  const retryOutbox = async () => {
+    setBusy(true); setError(''); setNotice('');
+    try {
+      const r = await api('/api/admin/outbox/retry', { method: 'POST' });
+      setNotice(`Outbox retry pass finished: ${r.processed ?? 0} processed, ${r.sent ?? 0} sent, ${r.failed ?? 0} failed, ${r.skipped ?? 0} skipped.${r.note ? ` ${r.note}` : ''}`);
+      setOutbox(await api('/api/admin/outbox'));
     } catch (err) { setError(err.message); } finally { setBusy(false); }
   };
 
@@ -189,7 +217,7 @@ export default function Admin() {
       <div className="page-head">
         <div>
           <h1>Admin</h1>
-          <p>Routing rules, holidays, the test clock and the escalation sweep. Changes here affect new grievances only, unless noted.</p>
+          <p>Routing rules, holidays, the test clock, the notification outbox and the escalation sweep. Changes here affect new grievances only, unless noted.</p>
         </div>
         <button className="btn ghost" onClick={runSweep} disabled={busy}>▶ Run escalation sweep now</button>
       </div>
@@ -202,6 +230,7 @@ export default function Admin() {
           ['routing', 'Routing rules'],
           ['holidays', 'Holidays'],
           ['clock', 'Test clock'],
+          ['outbox', 'Outbox'],
           ['users', 'Users'],
         ].map(([key, label]) => (
           <button key={key} role="tab" className={tab === key ? 'active' : ''} onClick={() => setTab(key)}>{label}</button>
@@ -380,6 +409,45 @@ export default function Admin() {
         </div>
       )}
 
+      {tab === 'outbox' && (
+        <div className="card">
+          <h2>Notification outbox</h2>
+          <p className="sub">
+            Email notifications waiting to be sent, with their delivery status and retry count.
+            {outbox?.note ? ` ${outbox.note}` : ''}
+          </p>
+          {outbox?.counts && (
+            <p className="sub">
+              {Object.entries(outbox.counts).map(([s, n]) => `${n} ${s}`).join(' · ') || 'No email rows yet.'}
+            </p>
+          )}
+          <div className="btn-row" style={{ marginTop: 0, marginBottom: 12 }}>
+            <button className="btn ghost small" type="button" onClick={retryOutbox} disabled={busy}>↻ Run retry pass</button>
+          </div>
+          {!outbox || outbox.rows.length === 0 ? (
+            <EmptyState icon="📬" title="Outbox is empty" text="No email notifications have been queued yet." />
+          ) : (
+            <div className="table-wrap">
+              <table>
+                <thead><tr><th>Created</th><th>To</th><th>Kind</th><th>Title</th><th>Status</th><th>Attempts</th></tr></thead>
+                <tbody>
+                  {outbox.rows.map((n) => (
+                    <tr key={n.id}>
+                      <td className="num">{fmtDate(n.created_at)}</td>
+                      <td>{n.user_name || n.user_email || '—'}</td>
+                      <td>{n.kind}</td>
+                      <td>{n.title}</td>
+                      <td>{n.status}</td>
+                      <td className="num">{n.attempts ?? 0}{n.attempts >= 5 ? ' (max)' : ''}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+      )}
+
       {tab === 'users' && (
         <div className="card">
           <h2>Users</h2>
@@ -393,7 +461,7 @@ export default function Admin() {
                     <td>{u.name}</td>
                     <td>{u.email}</td>
                     <td>{roleLabel(u.role)}</td>
-                    <td>{u.company || 'Rodic'}</td>
+                    <td>{u.company || 'Rodic Consultants'}</td>
                   </tr>
                 ))}
               </tbody>

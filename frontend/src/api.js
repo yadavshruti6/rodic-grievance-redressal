@@ -2,7 +2,9 @@
  * API client. In local dev the Vite proxy forwards /api to :4000.
  * In production set VITE_API_URL to the deployed backend URL.
  */
-const API_URL = import.meta.env.VITE_API_URL || '';
+// import.meta.env exists under Vite; under plain Node (unit tests) it
+// does not, so the optional chain keeps this module importable there.
+const API_URL = import.meta.env?.VITE_API_URL || '';
 
 let token = localStorage.getItem('rodic_token') || null;
 
@@ -16,23 +18,39 @@ export function getLastServerTime() { return lastServerTime; }
  * (slow, free-tier) backend on EVERY navigation, so each view showed a full
  * "Loading…" skeleton for ~8–12 s. Cached GETs are reused within `ttlMs`;
  * mutations invalidate the affected keys instead of refetching everything.
+ *
+ * Fix pass 3 (1 Dec 2026) — the cache used to be keyed by URL only, so
+ * after a sign-out + sign-in as a different user the dashboard briefly
+ * served the PREVIOUS user's role-scoped figures (a contractor saw the
+ * admin's global figures, including other companies' grievances, until
+ * Refresh was clicked). Two guards now: entries are namespaced by the
+ * current session token, AND the whole cache is cleared whenever the
+ * token changes (login, logout, user switch). A stale entry can therefore
+ * never be served to another user — see frontend/src/api.test.js.
  */
-const getCache = new Map(); // path -> { at, data }
+const getCache = new Map(); // namespaced key -> { at, data }
+const cacheKey = (path) => `${token || 'anon'}::${path}`;
+const cachePath = (key) => key.slice(key.indexOf('::') + 2);
 export function cachedApi(path, ttlMs = 30000) {
-  const hit = getCache.get(path);
+  const key = cacheKey(path);
+  const hit = getCache.get(key);
   if (hit && Date.now() - hit.at < ttlMs) return Promise.resolve(hit.data);
   return api(path).then((data) => {
-    getCache.set(path, { at: Date.now(), data });
+    getCache.set(key, { at: Date.now(), data });
     return data;
   });
 }
 export function invalidateCache(prefix) {
   for (const key of [...getCache.keys()]) {
-    if (!prefix || key.startsWith(prefix)) getCache.delete(key);
+    if (!prefix || cachePath(key).startsWith(prefix)) getCache.delete(key);
   }
 }
 
 export function setToken(t) {
+  // A token change means a different session (login / logout / user
+  // switch): drop every cached response with it, so the next user never
+  // sees the previous user's data (fix pass 3).
+  if (t !== token) getCache.clear();
   token = t;
   if (t) localStorage.setItem('rodic_token', t);
   else localStorage.removeItem('rodic_token');

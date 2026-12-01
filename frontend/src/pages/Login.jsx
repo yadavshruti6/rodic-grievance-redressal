@@ -6,17 +6,22 @@ import { api, setToken, roleLabel } from '../api.js';
  * Two names in the task brief were WRONG and are corrected here:
  *  - "Devendra Singh" is actually Devendra Prasad (seed.js).
  *  - "Rohan Mehta" is actually Rohan Shakti (seed.js), Shakti Constructions Pvt Ltd.
- * Shown as a fallback because GET /api/auth/demo-users returns 404 in
- * production (backend/src/routes/auth.js disables it when NODE_ENV is
- * 'production') — that is why the live login page said "Demo accounts
- * below" with no list below it. The API list is still preferred when it
- * answers (local dev); the fallback only fills the gap.
+ * The Rodic staff belong to "Rodic Consultants" — the organisation name
+ * used by the assignment itself (README title, portal header) and now a
+ * real company row in seed.js. The old fallback said just "Rodic" while
+ * the contractor button showed the full "Shakti Constructions Pvt Ltd",
+ * which looked like a truncated label (fix pass 3, 1 Dec 2026).
+ * Shown as the standard list because GET /api/auth/demo-users is
+ * intentionally disabled when NODE_ENV is 'production'
+ * (backend/src/routes/auth.js) — listing users is not something a
+ * production API should do. The API list is still preferred when it
+ * answers (local dev); the fallback below is identical either way.
  */
 const FALLBACK_DEMO_ACCOUNTS = [
-  { id: 'fallback-admin', name: 'Anita Deshmukh', email: 'admin@rodic.demo', role: 'admin', company: 'Rodic' },
-  { id: 'fallback-l1', name: 'Rajesh Kumar', email: 'rajesh@rodic.demo', role: 'officer_l1', company: 'Rodic' },
-  { id: 'fallback-l2', name: 'Vikram Malhotra', email: 'vikram@rodic.demo', role: 'officer_l2', company: 'Rodic' },
-  { id: 'fallback-l3', name: 'Devendra Prasad', email: 'devendra@rodic.demo', role: 'officer_l3', company: 'Rodic' },
+  { id: 'fallback-admin', name: 'Anita Deshmukh', email: 'admin@rodic.demo', role: 'admin', company: 'Rodic Consultants' },
+  { id: 'fallback-l1', name: 'Rajesh Kumar', email: 'rajesh@rodic.demo', role: 'officer_l1', company: 'Rodic Consultants' },
+  { id: 'fallback-l2', name: 'Vikram Malhotra', email: 'vikram@rodic.demo', role: 'officer_l2', company: 'Rodic Consultants' },
+  { id: 'fallback-l3', name: 'Devendra Prasad', email: 'devendra@rodic.demo', role: 'officer_l3', company: 'Rodic Consultants' },
   { id: 'fallback-contractor', name: 'Rohan Shakti', email: 'rohan@shakti.demo', role: 'contractor', company: 'Shakti Constructions Pvt Ltd' },
 ];
 const FALLBACK_DEMO_PASSWORD = 'rodic123';
@@ -109,7 +114,6 @@ export default function Login({ onLogin }) {
             <h3 style={{ margin: '22px 0 6px', fontSize: 14 }}>Demo accounts — click to fill in</h3>
             <p className="muted" style={{ margin: '0 0 4px' }}>
               Password for every demo account is <code>rodic123</code>.
-              {!demo && ' (Live list unavailable — showing the standard demo accounts.)'}
             </p>
             {grouped.map((g) => (
               <div key={g.family}>
@@ -117,7 +121,7 @@ export default function Login({ onLogin }) {
                 {g.users.map((u) => (
                   <button key={u.id} type="button" className="demo-user" onClick={() => pickDemo(u)}>
                     <span className="demo-main"><b>{u.name}</b>{' '}·{' '}{roleLabel(u.role)}{' '}·{' '}{u.email}</span>
-                    <span className="muted demo-company">{u.company || 'Rodic'}</span>
+                    <span className="muted demo-company">{u.company || 'Rodic Consultants'}</span>
                   </button>
                 ))}
               </div>

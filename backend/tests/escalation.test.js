@@ -61,6 +61,9 @@ describe('escalation sweep', () => {
     assert.equal(r.escalated[0].to, 2);
     assert.deepEqual(r.breached, ['GRV-T-0002']);
     assert.deepEqual(r.autoClosed, ['GRV-T-0003']);
+    // Fix pass 3: the sweep reports how many grievances it examined —
+    // all three fixture cases are actionable, so checked is 3.
+    assert.equal(r.checked, 3);
 
     const { rows: [a] } = await pool.query(
       "SELECT level, current_officer_id FROM grievances WHERE number = 'GRV-T-0001'");

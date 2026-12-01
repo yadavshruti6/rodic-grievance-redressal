@@ -1,1 +1,21 @@
-{"dependencies":{"react":"^19.3.1","react-dom":"^19.3.1"},"description":"Rodic Consultants — Contractor grievance redressal portal (Assignment 2) frontend","devDependencies":{"@vitejs/plugin-react":"^5.1.3","vite":"^7.3.1"},"name":"rodic-grievance-web","private":true,"scripts":{"build":"vite build","dev":"vite --host 0.0.0.0 --port 5173","preview":"vite preview --host 0.0.0.0 --port 4173"},"type":"module","version":"1.0.0"}
+{
+  "dependencies": {
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
+  },
+  "description": "Rodic Consultants — Contractor grievance redressal portal (Assignment 2) frontend",
+  "devDependencies": {
+    "@vitejs/plugin-react": "^5.1.3",
+    "vite": "^7.3.1"
+  },
+  "name": "rodic-grievance-web",
+  "private": true,
+  "scripts": {
+    "build": "vite build",
+    "dev": "vite --host 0.0.0.0 --port 5173",
+    "preview": "vite preview --host 0.0.0.0 --port 4173",
+    "test": "node --test src/api.test.js"
+  },
+  "type": "module",
+  "version": "1.0.0"
+}

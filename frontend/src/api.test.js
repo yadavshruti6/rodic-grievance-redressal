@@ -1,0 +1,93 @@
+/**
+ * Regression tests for the API client's GET cache (fix pass 3, 1 Dec 2026).
+ *
+ * The cache used to be keyed by URL only, so after a sign-out + sign-in as
+ * a different user the dashboard briefly served the PREVIOUS user's
+ * role-scoped figures (a contractor saw the admin's global figures,
+ * including other companies' grievances, until Refresh was clicked).
+ * These tests prove a token change — login, logout, user switch — never
+ * serves another user's cached data.
+ *
+ * Run: npm test   (node --test; no browser, no Vite, no Postgres)
+ * The browser globals the client needs (localStorage, fetch) are stubbed
+ * here; the client is imported dynamically AFTER the stubs are in place.
+ */
+import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+
+// --- browser stubs -------------------------------------------------------
+const store = new Map();
+globalThis.localStorage = {
+  getItem: (k) => (store.has(k) ? store.get(k) : null),
+  setItem: (k, v) => store.set(k, String(v)),
+  removeItem: (k) => store.delete(k),
+};
+
+// The "server" answers /api/dashboard differently per session token —
+// the admin sees global figures, the contractor only their own company.
+const ADMIN_DASH = { totals: { total: 8, open: 6 }, scope: 'admin-global' };
+const CONTRACTOR_DASH = { totals: { total: 2, open: 2 }, scope: 'contractor-own-company' };
+let fetchCalls = 0;
+globalThis.fetch = async (url, opts = {}) => {
+  fetchCalls += 1;
+  const auth = (opts.headers && opts.headers.Authorization) || '';
+  const payload = auth === 'Bearer token-contractor' ? CONTRACTOR_DASH : ADMIN_DASH;
+  return {
+    ok: true,
+    status: 200,
+    headers: { get: () => null },
+    text: async () => JSON.stringify(payload),
+  };
+};
+
+const api = await import('./api.js');
+
+describe('cachedApi user scoping (fix pass 3)', () => {
+  it('caches within the TTL for the same user', async () => {
+    api.setToken('token-admin');
+    fetchCalls = 0;
+    const first = await api.cachedApi('/api/dashboard', 60000);
+    const second = await api.cachedApi('/api/dashboard', 60000);
+    assert.equal(first.scope, 'admin-global');
+    assert.equal(second.scope, 'admin-global');
+    assert.equal(fetchCalls, 1, 'second call must come from the cache');
+  });
+
+  it('never serves the previous user’s data after a user switch', async () => {
+    api.setToken('token-admin');
+    const asAdmin = await api.cachedApi('/api/dashboard', 60000);
+    assert.equal(asAdmin.scope, 'admin-global');
+
+    // Sign out as admin, sign in as a contractor: the cached admin
+    // figures must NOT be served to the contractor.
+    api.setToken('token-contractor');
+    const asContractor = await api.cachedApi('/api/dashboard', 60000);
+    assert.equal(asContractor.scope, 'contractor-own-company');
+    assert.equal(asContractor.totals.total, 2, 'contractor sees only their own company');
+    assert.notEqual(asContractor.totals.total, asAdmin.totals.total);
+  });
+
+  it('refetches after logout + login as the first user again', async () => {
+    api.setToken('token-admin');
+    await api.cachedApi('/api/dashboard', 60000);
+    api.setToken(null); // logout clears the cache
+    api.setToken('token-admin'); // login again
+    fetchCalls = 0;
+    const again = await api.cachedApi('/api/dashboard', 60000);
+    assert.equal(again.scope, 'admin-global');
+    assert.equal(fetchCalls, 1, 'logout must have cleared the cache');
+  });
+
+  it('invalidateCache(prefix) still invalidates namespaced keys', async () => {
+    api.setToken('token-admin');
+    await api.cachedApi('/api/dashboard', 60000);
+    fetchCalls = 0;
+    api.invalidateCache('/api/dashboard');
+    await api.cachedApi('/api/dashboard', 60000);
+    assert.equal(fetchCalls, 1, 'Refresh must refetch after invalidation');
+    // …but an unrelated cached entry survives.
+    await api.cachedApi('/api/packages', 60000);
+    await api.cachedApi('/api/packages', 60000);
+    assert.equal(fetchCalls, 2, 'packages fetched once, dashboard once');
+  });
+});
