@@ -3,6 +3,7 @@ import cors from 'cors';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { pool } from './db.js';
+import { runMigrations } from './migrate.js';
 import authRoutes from './routes/auth.js';
 import grievanceRoutes from './routes/grievances.js';
 import adminRoutes from './routes/admin.js';
@@ -44,6 +45,21 @@ export function createApp() {
 
 if (import.meta.url === `file://${process.argv[1]}`) {
   const PORT = Number(process.env.PORT || 4000);
+  // Fix pass 8: apply pending schema changes BEFORE listening, so the
+  // server never serves code against a stale database. The Render web
+  // service starts with `node src/index.js` and never ran `npm run
+  // migrate` — that is how fix pass 7's audit_log.scope column never
+  // reached the live database and broke the whole Admin section. The
+  // migration is idempotent (see migrate.js), so a failed boot retries
+  // cleanly on the next start; a failed migration exits here instead
+  // of serving 500s on every Admin request.
+  try {
+    await runMigrations();
+  } catch (err) {
+    console.error('[api] startup migration failed — refusing to serve with a stale schema:', err.message);
+    await pool.end();
+    process.exit(1);
+  }
   const app = createApp();
   // NOTE: uploads are intentionally NOT served statically — every download
   // goes through /api/grievances/attachments/:id/download, which enforces

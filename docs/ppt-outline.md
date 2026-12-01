@@ -69,7 +69,7 @@ Presenter: Shruti Yadav. Time: ~10 minutes + demo.
 - Audit trail: who / what / old / new / when, append-only (DB trigger blocks
   UPDATE/DELETE).
 - 101 automated tests: working-day calculator, escalation, full API flow
-  (82 backend + 19 frontend tests passing).
+  (85 backend + 19 frontend tests passing).
 
 ## Slide 10 — What was hard (honestly)
 - The working-day calendar: Sundays, 2nd/4th Saturdays, DB holidays, and the

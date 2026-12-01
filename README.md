@@ -16,7 +16,7 @@ an escalation happen in minutes instead of days.
 
 This project came together in a single focused build session — one overnight
 shift, start to finish. The brief landed in the evening; by the next morning
-there was a working portal, 82 backend + 19 frontend tests passing, and a deployment plan. That pace
+there was a working portal, 85 backend + 19 frontend tests passing, and a deployment plan. That pace
 was only possible because the hard part was done first: before writing any UI,
 the SLA rules were pinned down on paper — what counts as a working day, when
 the clock starts, when it pauses, and exactly what "escalate" means. The
@@ -137,6 +137,14 @@ live app.
 > - **Free database expiry:** the free Render Postgres database expires
 >   **Dec 30, 2026**. After that date the live app needs a fresh database
 >   (re-run `npm run setup` against it) or it will stop responding.
+> - **Boot-time migrations (fix pass 8):** the server applies
+>   `backend/schema.sql` idempotently on every boot (`src/index.js` calls
+>   `runMigrations()` before it listens), so a deploy that changes the
+>   schema heals the database by itself — no manual `npm run migrate` on
+>   the host. This fixed a live failure where fix pass 7's `audit_log.scope`
+>   column never reached the Render database and the whole Admin section
+>   went blank. If the migration fails, the server refuses to start
+>   instead of serving against a stale schema.
 > - **Demo accounts:** every demo account uses the password `rodic123`,
 >   published in this README for evaluation. Change these passwords before
 >   any real use; the demo-user list endpoint (`GET /api/auth/demo-users`)
@@ -155,7 +163,8 @@ createdb rodic
 cd backend
 npm ci
 npm run setup        # migrate + seed demo data
-npm start            # or: npm run dev (watch mode)
+npm start            # or: npm run dev (watch mode) — also applies
+                     # pending schema migrations on boot (fix pass 8)
 
 # 3. Frontend — http://localhost:5173
 cd ../frontend
@@ -338,7 +347,7 @@ npm test
 ```
 
 ```
-ℹ pass 82
+ℹ pass 85
 ℹ fail 0
 ```
 
@@ -385,6 +394,15 @@ npm test
   a legacy SHA-256 hash logs in and upgrades to bcrypt in place; 5
   failed logins lock the account out with 429 (+ `Retry-After`) while
   other accounts are unaffected; a successful login resets the counter.
+- `tests/migrate.test.js` (fix pass 8) — boot-time migrations: a
+  pre-fix-pass-7 `audit_log` (NOT NULL `grievance_id`, no `scope`
+  column — the exact shape the live Render database still had) is
+  upgraded in place, legacy rows keep `scope='grievance'`, and the
+  Admin audit query + admin audit writes work afterwards; repeated
+  runs change nothing (row counts + sequence untouched); a real server
+  booted against an old-schema database heals it and serves working
+  Admin endpoints (audit/users/packages 200, empty-L2/L3 routing
+  rule → 400 with the clear message).
 
 Frontend (new in fix pass 3, 1 Dec 2026):
 
@@ -516,7 +534,7 @@ rodic-case-study/
 │   ├── src/                   # index, db, clock, workingDays, auth,
 │   │   ├── routes/            #   routes/, services/
 │   │   └── services/
-│   ├── tests/                 # 82 automated tests
+│   ├── tests/                 # 85 automated tests
 │   ├── Dockerfile / docker-entrypoint.sh
 │   └── .env.example
 ├── frontend/                  # React (Vite) SPA

@@ -49,7 +49,7 @@ Total target: ~4 minutes.
   clock, pause, escalation and audit trail behind every step."
 
 ## 3:40–4:00 — Wrap
-- Show the repo/README and the test run (`npm test` — 82 backend + 19 frontend passing).
+- Show the repo/README and the test run (`npm test` — 85 backend + 19 frontend passing).
 - *Say:* "React, Node.js and PostgreSQL, 101 automated tests, and the four
   Day-0 variants documented as extension points. Thank you."
 

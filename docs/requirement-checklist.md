@@ -21,7 +21,7 @@ Anything not yet proven is marked honestly below.
 - **Rule:** L1 acknowledge 2 working days, resolve 7; L2/L3 resolve 5 each.
   Skip Sundays, 2nd + 4th Saturdays, DB holidays. Raised after 18:00 counts
   from the next working day.
-- **Evidence:** `tests/workingDays.test.js` (part of 82 backend tests passing) covers
+- **Evidence:** `tests/workingDays.test.js` (part of 85 backend tests passing) covers
   after-18:00 rollover, Sundays, 2nd/4th Saturdays and holidays. Live:
   raised Fri 2026-12-04 17:00 IST (Mon 2026-12-07 is a seeded holiday) →
   SLA start Fri 2026-12-04, ack Tue 2026-12-08 18:00 IST, resolve Tue
@@ -103,7 +103,7 @@ Anything not yet proven is marked honestly below.
   calculator and escalation.
 - **Evidence:** `UPDATE audit_log …` is rejected live ("audit_log is
   append-only", trigger `forbid_audit_mutation`); DELETE is likewise
-  blocked. `npm test`: **82 pass, 0 fail** backend (workingDays, escalation,
+  blocked. `npm test`: **85 pass, 0 fail** backend (workingDays, escalation,
   dashboard, outbox, api, nudge, auth) + **19 pass, 0 fail** frontend.
   Detail screen shows the full trail with actor and timestamp.
 - **Fix pass 7:** attachment uploads and admin config changes
@@ -141,8 +141,11 @@ Anything not yet proven is marked honestly below.
 - GitHub repo https://github.com/yadavshruti6/rodic-grievance-redressal ·
   live app https://rodic-grievance-redressal.vercel.app/ · live API
   https://rodic-grievance-redressal.onrender.com — all healthy and
-  live-verified after the fix-pass-6 deploy. Fix pass 7 is tested locally
-  and awaiting its push + live re-verification.
+  live-verified after the fix-pass-6 deploy. Fix pass 7 is pushed
+  (commit `4e4d1fb0`) and live-verified 18:22 IST 1 Dec except for the
+  Admin section, which was broken by the missing `scope` column (see
+  "Fix pass 8" below). Fix pass 8 is tested locally and awaiting its
+  push + live re-verification after the Render redeploy.
 
 ## Honest gaps (do not claim these as done)
 1. No live-browser visual QA of the UI yet.
@@ -162,6 +165,41 @@ Anything not yet proven is marked honestly below.
   + login rate limiting, one-off datafix script deleted.
 - Suite now **82/82 backend + 19/19 frontend** (was 71/71 + 17/17).
   Live re-verification of fix pass 7 is still owed after its push.
+
+## Fix pass 8 (1 Dec 2026 evening — live Admin failure)
+- **Root cause:** fix pass 7 added the `audit_log.scope` column and
+  relaxed `grievance_id` to NULLABLE in `schema.sql`, but the Render web
+  service starts with `node src/index.js` and never ran `npm run
+  migrate` — so the live database never got the column. Every Admin
+  write and the Admin audit read then failed with "column a.scope does
+  not exist", and because the Admin page loads all its tabs with one
+  `Promise.all`, the whole Admin section went blank (users/packages/
+  routing dropdowns empty, Admin audit untrustworthy). Live-verified
+  18:22 IST 1 Dec: breach filter, pagination, rate limiting, downloads
+  and the datafix deletion all PASS; only the Admin section was broken.
+- **Fix:** the server now applies `schema.sql` idempotently on every
+  boot — `src/index.js` calls `runMigrations()` (exported from the
+  refactored `src/migrate.js`; the `npm run migrate` CLI is unchanged)
+  before it listens. A failed migration refuses to start (exit 1)
+  instead of serving against a stale schema; the statements are
+  idempotent, so a restart retries cleanly. The Docker entrypoint's
+  `node src/migrate.js` stays (harmless double run). Deploy overlap is
+  safe: the migration only adds a column and relaxes a constraint,
+  which the old code tolerates.
+- **Proof:** new `tests/migrate.test.js` (3 tests) reproduces the live
+  failure — a pre-fix-pass-7 `audit_log` is upgraded in place, legacy
+  rows keep `scope='grievance'`, repeated runs change nothing, and a
+  real server booted against an old-schema database heals it and serves
+  working Admin endpoints (audit/users/packages 200, empty-L2/L3 routing
+  rule → 400 with the clear message). The nudge was also proved
+  end-to-end locally through the real server with the test clock
+  (clock to 2 Dec 17:00 IST; sweep 1 nudges GRV-2026-0003, sweep 2
+  nudges nothing; exactly 4 notifications + 1 audit row).
+- Suite now **85/85 backend + 19/19 frontend** (was 82/82 + 19/19).
+  Live re-verification of fix pass 8 is still owed after its push +
+  Render redeploy: Admin tabs load with no banner, routing dropdowns
+  populated, empty-L2/L3 rule → 400 with the clear message, Admin
+  audit lists rows.
 
 ## Verification note (30 Nov 2026, post-build audit)
 - First full test run after the build: **25/27 passing**. The 2 failures were the two most important behaviours — SLA deadlines and clock pause.
