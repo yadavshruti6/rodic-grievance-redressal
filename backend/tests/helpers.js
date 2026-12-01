@@ -1,8 +1,8 @@
 /** Shared setup for integration tests (test DB: rodic_test). */
 import fs from 'node:fs';
 import path from 'node:path';
-import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
+import { hashPassword } from '../src/auth.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -20,8 +20,6 @@ export async function resetDb(pool) {
   await pool.query("SELECT setval('grievance_seq', 1, false)");
 }
 
-const hash = (p) => createHash('sha256').update(p).digest('hex');
-
 /** Minimal seed: 1 company, 5 users, 1 package, 1 routing rule, 1 holiday. */
 export async function seedMinimal(pool) {
   const { rows: [co] } = await pool.query(
@@ -30,7 +28,7 @@ export async function seedMinimal(pool) {
     const { rows: [r] } = await pool.query(
       `INSERT INTO users (name, email, password_hash, role, company_id)
        VALUES ($1, $2, $3, $4, $5) RETURNING id`,
-      [name, email, hash('rodic123'), role, companyId]);
+      [name, email, await hashPassword('rodic123'), role, companyId]);
     return r.id;
   };
   const ids = {
@@ -60,15 +58,17 @@ export async function insertGrievance(pool, g) {
        (number, company_id, raised_by_id, package_id, category, subject, description,
         status, level, breached, level1_officer_id, level2_officer_id, level3_officer_id,
         current_officer_id, submitted_at, sla_start_date, ack_deadline, acknowledged_at,
-        resolve_deadline, original_resolve_deadline, resolved_at, closed_at)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22)
+        resolve_deadline, original_resolve_deadline, resolved_at, closed_at,
+        paused_at, pause_start_date)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24)
      RETURNING *`,
     [g.number, g.company_id, g.raised_by_id, g.package_id, g.category, g.subject,
      g.description || 'test', g.status || 'Submitted', g.level || 1, g.breached || false,
      g.l1, g.l2, g.l3, g.current_officer_id || g.l1,
      g.submitted_at, g.sla_start_date, g.ack_deadline || null, g.acknowledged_at || null,
      g.resolve_deadline, g.original_resolve_deadline || g.resolve_deadline,
-     g.resolved_at || null, g.closed_at || null]
+     g.resolved_at || null, g.closed_at || null,
+     g.paused_at || null, g.pause_start_date || null]
   );
   return row;
 }

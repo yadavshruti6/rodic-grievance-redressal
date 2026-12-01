@@ -68,8 +68,8 @@ Presenter: Shruti Yadav. Time: ~10 minutes + demo.
   escalation happen in seconds — the panel demo.
 - Audit trail: who / what / old / new / when, append-only (DB trigger blocks
   UPDATE/DELETE).
-- 88 automated tests: working-day calculator, escalation, full API flow
-  (71 backend + 17 frontend tests passing).
+- 101 automated tests: working-day calculator, escalation, full API flow
+  (82 backend + 19 frontend tests passing).
 
 ## Slide 10 — What was hard (honestly)
 - The working-day calendar: Sundays, 2nd/4th Saturdays, DB holidays, and the
@@ -96,9 +96,10 @@ Presenter: Shruti Yadav. Time: ~10 minutes + demo.
 - Variants A–D as extension points: multi-package grievances (link table);
   escalation to Project Director on breach (level 4); OTP-based public status
   tracking (reuse the contractor serializer); bulk CSV import of legacy cases.
-- Limits, stated plainly: demo passwords are `rodic123`; SHA-256 demo hashing
-  → bcrypt before production; no real email (outbox only); hosted deployment
-  in progress; no live-browser visual QA yet.
+- Limits, stated plainly: demo passwords are `rodic123`; bcrypt hashing
+  with login rate limiting (token in localStorage, open CORS — harden
+  before production); no real email (outbox only); no live-browser
+  visual QA yet.
 - Next steps: finish the deploy, bcrypt + env secrets, real SMTP,
   per-package dashboards, mobile-friendly PWA.
 - **Thank you — questions?**

@@ -50,6 +50,9 @@ export default function Admin() {
   // Gap (c): the outbox list/retry endpoints exist, but there was no
   // Outbox tab in this UI. Read-only list + one "retry pass" button.
   const [outbox, setOutbox] = useState(null);
+  // Fix pass 7: the admin config audit trail (users/packages/routing
+  // changes) — read-only list, newest first.
+  const [adminAudit, setAdminAudit] = useState([]);
 
   const [ruleForm, setRuleForm] = useState({ category: '', package_id: '', level1_officer_id: '', level2_officer_id: '', level3_officer_id: '' });
   const [holForm, setHolForm] = useState({ day: '', label: '' });
@@ -86,7 +89,7 @@ export default function Admin() {
     setLoading(true);
     setError('');
     try {
-      const [r, h, u, p, c, o, co] = await Promise.all([
+      const [r, h, u, p, c, o, co, au] = await Promise.all([
         api('/api/admin/routing'),
         api('/api/admin/holidays'),
         api('/api/admin/users'),
@@ -94,10 +97,12 @@ export default function Admin() {
         api('/api/admin/test-clock'),
         api('/api/admin/outbox'),
         api('/api/admin/companies'),
+        api('/api/admin/audit'),
       ]);
       setRules(r); setHolidays(h); setUsers(u); setPackages(p); setCompanies(co);
       applyClockResponse(c);
       setOutbox(o);
+      setAdminAudit(au);
     } catch (err) {
       setError(err.message || 'Could not load admin data');
     } finally {
@@ -234,7 +239,7 @@ export default function Admin() {
       // `count()` is tolerant of both shapes so an older backend still
       // renders a number instead of a blank.
       const count = (v) => (Array.isArray(v) ? v.length : (v ?? 0));
-      setNotice(`Escalation sweep finished: ${count(r.escalated)} escalated, ${count(r.checked)} checked, ${count(r.autoClosed)} auto-closed.`);
+      setNotice(`Escalation sweep finished: ${count(r.escalated)} escalated, ${count(r.checked)} checked, ${count(r.autoClosed)} auto-closed, ${count(r.nudged)} nudged.`);
       await load();
     } catch (err) { setError(err.message); } finally { setBusy(false); }
   };
@@ -276,6 +281,7 @@ export default function Admin() {
           ['clock', 'Test clock'],
           ['outbox', 'Outbox'],
           ['users', 'Users & packages'],
+          ['audit', 'Admin audit'],
         ].map(([key, label]) => (
           <button key={key} role="tab" className={tab === key ? 'active' : ''} onClick={() => setTab(key)}>{label}</button>
         ))}
@@ -285,6 +291,10 @@ export default function Admin() {
         <div className="card">
           <h2>Routing rules</h2>
           <p className="sub">Category + package → officers per level. The latest rule is used when a grievance is raised; older cases keep their snapshot.</p>
+          {/* Fix pass 7: every level must name an officer — the server
+              rejects a rule with a missing L2/L3 (400), and the form
+              now requires both selects as well. */}
+          <p className="sub">All three levels are required: a rule with no L2 or L3 officer would leave an escalated grievance with nobody to assign to.</p>
           {rules.length === 0 ? (
             <EmptyState icon="🗺️" title="No routing rules" text="Add the first rule below." />
           ) : (
@@ -334,14 +344,14 @@ export default function Admin() {
               </div>
               <div>
                 <label htmlFor="r-l2">Level 2 officer</label>
-                <select id="r-l2" value={ruleForm.level2_officer_id} onChange={(e) => setRuleForm({ ...ruleForm, level2_officer_id: e.target.value })}>
+                <select id="r-l2" value={ruleForm.level2_officer_id} onChange={(e) => setRuleForm({ ...ruleForm, level2_officer_id: e.target.value })} required>
                   <option value="">Select…</option>
                   {officers(2).map((u) => <option key={u.id} value={u.id}>{u.name}</option>)}
                 </select>
               </div>
               <div>
                 <label htmlFor="r-l3">Level 3 officer</label>
-                <select id="r-l3" value={ruleForm.level3_officer_id} onChange={(e) => setRuleForm({ ...ruleForm, level3_officer_id: e.target.value })}>
+                <select id="r-l3" value={ruleForm.level3_officer_id} onChange={(e) => setRuleForm({ ...ruleForm, level3_officer_id: e.target.value })} required>
                   <option value="">Select…</option>
                   {officers(3).map((u) => <option key={u.id} value={u.id}>{u.name}</option>)}
                 </select>
@@ -577,6 +587,35 @@ export default function Admin() {
               <button className="btn" type="submit" disabled={busy}>Add package</button>
             </div>
           </form>
+        </div>
+      )}
+
+      {tab === 'audit' && (
+        <div className="card">
+          <h2>Admin audit trail</h2>
+          <p className="sub">
+            Every admin config change — users, packages and routing rules — who made it and when.
+            Grievance audit rows live on each grievance’s detail page; this tab is for config only.
+          </p>
+          {adminAudit.length === 0 ? (
+            <EmptyState icon="📜" title="No admin changes yet" text="User, package and routing-rule changes will appear here." />
+          ) : (
+            <div className="table-wrap">
+              <table>
+                <thead><tr><th>When</th><th>Action</th><th>Details</th><th>By</th></tr></thead>
+                <tbody>
+                  {adminAudit.map((a) => (
+                    <tr key={a.id}>
+                      <td className="num">{fmtDate(a.created_at)}</td>
+                      <td>{String(a.action || '').replace(/_/g, ' ')}</td>
+                      <td>{a.new_value || a.field || '—'}</td>
+                      <td>{a.actor_name || 'System'}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
         </div>
       )}
     </>

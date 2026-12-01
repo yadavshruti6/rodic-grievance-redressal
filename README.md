@@ -16,7 +16,7 @@ an escalation happen in minutes instead of days.
 
 This project came together in a single focused build session — one overnight
 shift, start to finish. The brief landed in the evening; by the next morning
-there was a working portal, 71 backend + 17 frontend tests passing, and a deployment plan. That pace
+there was a working portal, 82 backend + 19 frontend tests passing, and a deployment plan. That pace
 was only possible because the hard part was done first: before writing any UI,
 the SLA rules were pinned down on paper — what counts as a working day, when
 the clock starts, when it pauses, and exactly what "escalate" means. The
@@ -237,9 +237,11 @@ their own company's grievances.
                                        └────────────────────┘
 ```
 
-- **Auth:** email + password (SHA-256 demo hashing — replace with bcrypt for
-  production), DB-backed session tokens, role-based access
-  (`admin`, `officer_l1/l2/l3`, `contractor`).
+- **Auth:** email + password (bcrypt, cost 10, with a transparent
+  upgrade for older SHA-256 hashes on login), DB-backed session tokens,
+  role-based access (`admin`, `officer_l1/l2/l3`, `contractor`), and
+  login rate limiting (5 failed attempts in 15 minutes per email+IP →
+  429 with `Retry-After`).
 - **SLA math:** all deadlines are computed in IST working days. A working day
   is Mon–Sat except Sundays, 2nd + 4th Saturdays, and rows in the `holidays`
   table. `addWorkingDays`/`workingDaysBetween` are pure functions and are
@@ -323,7 +325,9 @@ officer, submitted/sla-start/ack/resolve/original-resolve deadlines,
 `total_paused_working_days`, `breached`, `linked_grievance_id`),
 `notes` (`is_internal`), `attachments` (`is_internal`, stored on disk),
 `notifications` (channel `in_app`/`email`, `is_read`), `escalations`
-(unique per grievance + from-level), `audit_log` (append-only trigger),
+(unique per grievance + from-level), `audit_log` (append-only trigger;
+`scope` is `grievance` for grievance rows and `admin` for admin config
+changes, which have a NULL `grievance_id`),
 `sessions`, `settings` (test clock). Full DDL: `backend/schema.sql`.
 
 ## Tests
@@ -334,7 +338,7 @@ npm test
 ```
 
 ```
-ℹ pass 65
+ℹ pass 82
 ℹ fail 0
 ```
 
@@ -356,7 +360,11 @@ npm test
   returns real server time in the body; variant A and C behaviour when
   activated (and reset to inactive afterwards); Excel register export
   (public fields only), PDF acknowledgement letter, and the one-time
-  contractor satisfaction rating on a Closed grievance.
+  contractor satisfaction rating on a Closed grievance; **fix pass 7:**
+  list pagination (page envelope, legacy bare array without params),
+  breached filter, routing validation (null L2/L3 → 400), attachment
+  audit rows (internal ones hidden from contractors), admin audit
+  endpoint (admin-only, `scope='admin'`).
 - `tests/outbox.test.js` — `notify()` idempotency (same key twice inserts
   once, different key inserts again, no key inserts plainly);
   `processOutbox()` retry (success → sent; failure → attempt counted,
@@ -369,6 +377,14 @@ npm test
 - `tests/dashboard.test.js` — officer filter narrows every aggregate;
   submitted-date-range filter (IST dates); officer + date combined;
   400 on invalid values; contractor scoping still applies under filters.
+- `tests/nudge.test.js` — a grievance sitting in "Awaiting contractor"
+  for 3+ working days gets exactly one reminder notification (and one
+  audit row); a 2-day waiter gets none; repeated and concurrent sweeps
+  never re-nudge (deterministic key `nudge:<id>`).
+- `tests/auth.test.js` — seeded users carry bcrypt hashes and log in;
+  a legacy SHA-256 hash logs in and upgrades to bcrypt in place; 5
+  failed logins lock the account out with 429 (+ `Retry-After`) while
+  other accounts are unaffected; a successful login resets the counter.
 
 Frontend (new in fix pass 3, 1 Dec 2026):
 
@@ -378,7 +394,7 @@ npm test
 ```
 
 ```
-ℹ pass 4
+ℹ pass 19
 ℹ fail 0
 ```
 
@@ -387,6 +403,9 @@ npm test
   cached dashboard figures; logout clears the cache; `invalidateCache`
   (prefix) still works with token-namespaced keys. The two user-switch
   tests fail against the old URL-only cache (negative control, 1 Dec 2026).
+- `buildGrievanceQuery` (fix pass 7) — the list query builder: full
+  filter + pagination query, empty filters omitted, no pagination params
+  unless asked (the API returns the legacy bare array without them).
 
 Verified numbers (live run, 30 Nov 2026): raise Fri 2026-12-04 17:00 IST
 (2026-12-07 Mon is a seeded holiday) → SLA start Fri 2026-12-04, ack
@@ -480,9 +499,10 @@ Built after the core + panel tests, all covered by `tests/api.test.js`:
   similarity by token overlap (see `services/duplicates.js`).
 - Seeded holidays include 2026-12-07 (Monday) to demonstrate a mid-week
   holiday skip.
-- Demo passwords are `rodic123` for every seed account; demo hashing is
-  SHA-256 — swap in bcrypt + a `JWT_SECRET`-style session secret before
-  any production use. No real email is sent (outbox only).
+- Demo passwords are `rodic123` for every seed account; passwords are
+  bcrypt-hashed (cost 10) with login rate limiting (5 failures / 15 min
+  → 429). The token lives in localStorage and CORS is open — change the
+  passwords and harden auth before any real use. No real email is sent (outbox only).
 
 ## Project layout
 
@@ -496,7 +516,7 @@ rodic-case-study/
 │   ├── src/                   # index, db, clock, workingDays, auth,
 │   │   ├── routes/            #   routes/, services/
 │   │   └── services/
-│   ├── tests/                 # 65 automated tests
+│   ├── tests/                 # 82 automated tests
 │   ├── Dockerfile / docker-entrypoint.sh
 │   └── .env.example
 ├── frontend/                  # React (Vite) SPA

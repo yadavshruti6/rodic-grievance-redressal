@@ -43,6 +43,36 @@ router.post('/sweep', requireAdminOrCron, async (req, res, next) => {
 
 router.use(requireAuth, requireRole('admin'));
 
+// Fix pass 7: admin config changes are written to the audit trail too.
+// They belong to no grievance, so the row has grievance_id NULL and
+// scope='admin' (audit_log.grievance_id became nullable in this pass).
+// Call inside the same transaction as the change so the two never part.
+async function auditAdmin(client, actorId, action, field, oldValue, newValue) {
+  await client.query(
+    `INSERT INTO audit_log (grievance_id, scope, actor_id, action, field, old_value, new_value)
+     VALUES (NULL, 'admin', $1, $2, $3, $4, $5)`,
+    [actorId, action, field, oldValue ?? null, newValue ?? null]
+  );
+}
+
+// ------------------------------------------------------------ admin audit
+// The admin config audit trail: users/packages/routing-rule changes, most
+// recent first. Admin-only (the router.use above already enforces it).
+router.get('/audit', async (req, res, next) => {
+  try {
+    const { rows } = await pool.query(
+      `SELECT a.id, a.action, a.field, a.old_value, a.new_value, a.created_at,
+              u.name AS actor_name
+         FROM audit_log a
+         LEFT JOIN users u ON u.id = a.actor_id
+        WHERE a.scope = 'admin'
+        ORDER BY a.created_at DESC, a.id DESC
+        LIMIT 100`
+    );
+    res.json(rows);
+  } catch (err) { next(err); }
+});
+
 // ------------------------------------------------------------ routing rules
 router.get('/routing', async (req, res, next) => {
   try {
@@ -66,6 +96,26 @@ router.post('/routing', async (req, res, next) => {
     if (!category || !package_id || !level1_officer_id) {
       return res.status(400).json({ error: 'category, package_id and level1_officer_id are required' });
     }
+    // Fix pass 7: a routing rule with a null L2 or L3 officer is a hole
+    // in the escalation chain — a grievance that escalates to a level
+    // with no officer has nobody to assign to. Refuse to save it.
+    if (!level2_officer_id || !level3_officer_id) {
+      return res.status(400).json({
+        error: 'level2_officer_id and level3_officer_id are required — a routing rule must name an officer at every level',
+      });
+    }
+    // The named package and officers must exist (clear 400s, not a
+    // foreign-key 500 from the insert). The same officer may legitimately
+    // serve two levels (the seed tests do this), so existence is checked
+    // against the DISTINCT ids, not the raw count.
+    const { rows: [pkg] } = await pool.query(
+      'SELECT id FROM packages WHERE id = $1', [package_id]);
+    const distinctOfficers = [...new Set([level1_officer_id, level2_officer_id, level3_officer_id])];
+    const { rows: officers } = await pool.query(
+      'SELECT id FROM users WHERE id = ANY($1::int[])', [distinctOfficers]);
+    if (!pkg || officers.length !== distinctOfficers.length) {
+      return res.status(400).json({ error: 'package_id or an officer id does not exist' });
+    }
     // Defect 4: re-saving an existing combination silently created a
     // second identical row. The same category + package + officer chain
     // (NULL levels compare equal via IS NOT DISTINCT FROM) is a
@@ -87,13 +137,18 @@ router.post('/routing', async (req, res, next) => {
         existing_rule_id: existing[0].id,
       });
     }
-    const { rows: [rule] } = await pool.query(
-      `INSERT INTO routing_rules
-         (category, package_id, level1_officer_id, level2_officer_id, level3_officer_id, created_by)
-       VALUES ($1, $2, $3, $4, $5, $6) RETURNING *`,
-      [category, package_id, level1_officer_id, level2_officer_id || null,
-       level3_officer_id || null, req.user.id]
-    );
+    const rule = await withTx(async (client) => {
+      const { rows: [r] } = await client.query(
+        `INSERT INTO routing_rules
+           (category, package_id, level1_officer_id, level2_officer_id, level3_officer_id, created_by)
+         VALUES ($1, $2, $3, $4, $5, $6) RETURNING *`,
+        [category, package_id, level1_officer_id, level2_officer_id || null,
+         level3_officer_id || null, req.user.id]
+      );
+      await auditAdmin(client, req.user.id, 'admin_routing_rule_created', 'routing_rule',
+        null, `${category} · package ${package_id} · L1 ${level1_officer_id} / L2 ${level2_officer_id} / L3 ${level3_officer_id}`);
+      return r;
+    });
     // Applies only to NEW grievances: existing ones keep their snapshot.
     res.status(201).json({ ...rule, note: 'Applies only to grievances raised after this change.' });
   } catch (err) {
@@ -267,12 +322,19 @@ router.post('/users', async (req, res, next) => {
     if (role === 'contractor' && !company_id) {
       return res.status(400).json({ error: 'contractors need a company_id' });
     }
-    const { rows: [u] } = await pool.query(
-      `INSERT INTO users (name, email, role, company_id, password_hash)
-       VALUES ($1, $2, $3, $4, $5)
-       RETURNING id, name, email, role, company_id`,
-      [name, email, role, company_id || null, hashPassword(password || 'rodic123')]
-    );
+    const u = await withTx(async (client) => {
+      const { rows: [row] } = await client.query(
+        `INSERT INTO users (name, email, role, company_id, password_hash)
+         VALUES ($1, $2, $3, $4, $5)
+         RETURNING id, name, email, role, company_id`,
+        // Fix pass 7: hashPassword is async (bcrypt) — it must be awaited
+        // before the insert, or a Promise object lands in password_hash.
+        [name, email, role, company_id || null, await hashPassword(password || 'rodic123')]
+      );
+      await auditAdmin(client, req.user.id, 'admin_user_created', 'user',
+        null, `${row.name} <${row.email}> (${row.role})`);
+      return row;
+    });
     res.status(201).json(u);
   } catch (err) {
     if (err.code === '23505') {
@@ -296,10 +358,15 @@ router.post('/packages', async (req, res, next) => {
     if (!code || !name) {
       return res.status(400).json({ error: 'code and name are required' });
     }
-    const { rows: [p] } = await pool.query(
-      'INSERT INTO packages (code, name) VALUES ($1, $2) RETURNING *',
-      [code, name]
-    );
+    const p = await withTx(async (client) => {
+      const { rows: [row] } = await client.query(
+        'INSERT INTO packages (code, name) VALUES ($1, $2) RETURNING *',
+        [code, name]
+      );
+      await auditAdmin(client, req.user.id, 'admin_package_created', 'package',
+        null, `${row.code} — ${row.name}`);
+      return row;
+    });
     res.status(201).json(p);
   } catch (err) {
     if (err.code === '23505') {

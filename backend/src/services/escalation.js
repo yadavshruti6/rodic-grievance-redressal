@@ -29,6 +29,7 @@ import {
   istAtHour,
   istDateKey,
   loadHolidays,
+  toKey,
   workingDaysBetween,
 } from '../workingDays.js';
 
@@ -40,6 +41,7 @@ const SWEEP_LOCK_KEY = 20261130; // arbitrary advisory-lock key for this app
 const escKey = (g, from, to) => `escalate:${g.id}:${from}:${to}`;
 const breachKey = (g) => `breach:${g.id}`;
 const autoCloseKey = (g) => `auto_close:${g.id}`;
+const nudgeKey = (g) => `nudge:${g.id}`;
 
 async function audit(client, grievanceId, actorId, action, field, oldValue, newValue) {
   await client.query(
@@ -63,17 +65,19 @@ async function adminIds(client) {
 }
 
 /**
- * One sweep pass. Returns { escalated, breached, autoClosed, checked, skipped }.
- * `escalated` / `breached` / `autoClosed` are arrays of grievance numbers
- * (the in-process scheduler and the cron log read their .length); `checked`
- * is the number of grievances examined in this pass. Fix pass 3
- * (1 Dec 2026): the Admin screen used to read `r.escalated` as a number
- * and `r.checked` / `r.auto_closed` as fields that never existed, so a
- * no-op sweep rendered "escalated, 0 checked" with no number at all.
+ * One sweep pass. Returns { escalated, breached, autoClosed, nudged, checked, skipped }.
+ * `escalated` / `breached` / `autoClosed` / `nudged` are arrays of
+ * grievance numbers (the in-process scheduler and the cron log read their
+ * .length); `checked` is the number of grievances examined in this pass.
+ * Fix pass 3 (1 Dec 2026): the Admin screen used to read `r.escalated`
+ * as a number and `r.checked` / `r.auto_closed` as fields that never
+ * existed, so a no-op sweep rendered "escalated, 0 checked" with no
+ * number at all. Fix pass 7 adds `nudged` (see the Awaiting-contractor
+ * branch below).
  * `nowOverride` is used by tests to inject a fixed time.
  */
 export async function runEscalationSweep(nowOverride) {
-  const result = { escalated: [], breached: [], autoClosed: [], checked: 0, skipped: 0 };
+  const result = { escalated: [], breached: [], autoClosed: [], nudged: [], checked: 0, skipped: 0 };
 
   await withTx(async (client) => {
     // Only one sweeper at a time (per database).
@@ -91,15 +95,46 @@ export async function runEscalationSweep(nowOverride) {
     const nowKey = istDateKey(now);
 
     // Lock every actionable grievance row so two sweepers cannot race.
+    // Fix pass 7: 'Awaiting contractor' rows are examined too — the
+    // nudge branch below needs them (previously the sweep never looked
+    // at a paused grievance, so one could stall silently forever).
     const { rows: due } = await client.query(
       `SELECT * FROM grievances
-        WHERE status IN ('Submitted','Acknowledged','Under review','Reopened')
+        WHERE status IN ('Submitted','Acknowledged','Under review','Reopened','Awaiting contractor')
            OR status = 'Resolved'
         FOR UPDATE SKIP LOCKED`
     );
     result.checked = due.length;
 
     for (const g of due) {
+      if (g.status === 'Awaiting contractor') {
+        // Fix pass 7 — the contractor nudge: while the clock is paused
+        // no deadline applies, so nothing else in this sweep can move
+        // the case. After 3+ working days waiting, send ONE reminder to
+        // the contractor (and the admins) via the outbox. Idempotency
+        // is the deterministic key `nudge:<id>` — notify() inserts
+        // nothing on a repeat sweep, and the audit row is written only
+        // when the notification actually inserted, so the trail shows
+        // exactly one nudge per grievance, ever.
+        const pausedDays = g.pause_start_date
+          ? workingDaysBetween(toKey(g.pause_start_date), nowKey, holidays)
+          : 0;
+        if (pausedDays >= 3) {
+          const inserted = await notify(client,
+            [g.raised_by_id, ...(await adminIds(client))], g.id,
+            'awaiting_contractor_nudge',
+            `Reminder: Grievance ${g.number} awaits your reply`,
+            `It has been ${pausedDays} working days since the officer asked for information on ${g.number}. Please reply so the grievance can move forward.`,
+            nudgeKey(g));
+          if (inserted > 0) {
+            await audit(client, g.id, null, 'contractor_nudge', 'reminder', null,
+              `${pausedDays} working days awaiting contractor`);
+            result.nudged.push(g.number);
+          }
+        }
+        continue;
+      }
+
       if (g.status === 'Resolved') {
         // Auto-close: resolved 10+ working days ago, no reply.
         const daysSinceResolved = workingDaysBetween(

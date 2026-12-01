@@ -222,7 +222,13 @@ UPDATE notifications SET status = 'sent' WHERE channel = 'in_app' AND status = '
 -- Audit trail: append-only. A trigger blocks UPDATE/DELETE.
 CREATE TABLE IF NOT EXISTS audit_log (
   id           SERIAL PRIMARY KEY,
-  grievance_id INTEGER NOT NULL REFERENCES grievances(id) ON DELETE CASCADE,
+  -- Fix pass 7: grievance_id is nullable — admin config changes (users,
+  -- packages, routing rules) are audit rows too, and they belong to no
+  -- grievance. Those rows carry scope='admin'; grievance rows keep
+  -- scope='grievance'. The breach-once partial index still works: it only
+  -- applies to action='breach', which always has a grievance.
+  grievance_id INTEGER REFERENCES grievances(id) ON DELETE CASCADE,
+  scope        TEXT NOT NULL DEFAULT 'grievance' CHECK (scope IN ('grievance', 'admin')),
   actor_id     INTEGER REFERENCES users(id),
   action       TEXT NOT NULL,
   field        TEXT,
@@ -230,6 +236,11 @@ CREATE TABLE IF NOT EXISTS audit_log (
   new_value    TEXT,
   created_at   TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+-- Existing databases: relax the old NOT NULL constraint on grievance_id
+-- and add the scope column (no-op on a fresh database, where the DDL
+-- above already has them).
+ALTER TABLE audit_log ALTER COLUMN grievance_id DROP NOT NULL;
+ALTER TABLE audit_log ADD COLUMN IF NOT EXISTS scope TEXT NOT NULL DEFAULT 'grievance' CHECK (scope IN ('grievance', 'admin'));
 CREATE INDEX IF NOT EXISTS idx_audit_grievance ON audit_log(grievance_id, created_at);
 
 -- Breach idempotency at the database level (defect 5, 1 Dec 2026): one

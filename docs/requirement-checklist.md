@@ -21,7 +21,7 @@ Anything not yet proven is marked honestly below.
 - **Rule:** L1 acknowledge 2 working days, resolve 7; L2/L3 resolve 5 each.
   Skip Sundays, 2nd + 4th Saturdays, DB holidays. Raised after 18:00 counts
   from the next working day.
-- **Evidence:** `tests/workingDays.test.js` (part of 71 backend tests passing) covers
+- **Evidence:** `tests/workingDays.test.js` (part of 82 backend tests passing) covers
   after-18:00 rollover, Sundays, 2nd/4th Saturdays and holidays. Live:
   raised Fri 2026-12-04 17:00 IST (Mon 2026-12-07 is a seeded holiday) →
   SLA start Fri 2026-12-04, ack Tue 2026-12-08 18:00 IST, resolve Tue
@@ -35,6 +35,11 @@ Anything not yet proven is marked honestly below.
   resolve moves exactly +2 working days (Dec 15 → Dec 17), original
   deadline preserved. Detail screen shows both deadlines and
   "Clock paused: N working day(s)".
+- **Fix pass 7:** a grievance sitting Awaiting contractor for 3+ working
+  days now gets one idempotent reminder to the contractor via the outbox
+  (deterministic key `nudge:<id>`; `tests/nudge.test.js` proves
+  exactly-once across repeated and concurrent sweeps), so a paused case
+  can no longer stall silently forever.
 
 ### 4. Automatic escalation — ✅ Verified
 - **Rule:** L1→L2→L3→Breached, runs with nobody logged in, survives restart,
@@ -98,9 +103,16 @@ Anything not yet proven is marked honestly below.
   calculator and escalation.
 - **Evidence:** `UPDATE audit_log …` is rejected live ("audit_log is
   append-only", trigger `forbid_audit_mutation`); DELETE is likewise
-  blocked. `npm test`: **66 pass, 0 fail** backend (workingDays, escalation,
-  dashboard, outbox, api) + **16 pass, 0 fail** frontend.
+  blocked. `npm test`: **82 pass, 0 fail** backend (workingDays, escalation,
+  dashboard, outbox, api, nudge, auth) + **19 pass, 0 fail** frontend.
   Detail screen shows the full trail with actor and timestamp.
+- **Fix pass 7:** attachment uploads and admin config changes
+  (users/packages/routing rules) now write audit rows too
+  (`audit_log.grievance_id` nullable, `scope` grievance/admin);
+  `GET /api/admin/audit` + the Admin "Admin audit" tab list the config
+  rows. The list is paginated (`?page=&page_size=`, 20/page in the UI)
+  and breach is a first-class filter + badge on the list and detail
+  pages; a routing rule with a null L2/L3 is refused with 400.
 
 ## Status flow & rules — ✅ Verified
 - Submitted → Acknowledged → Under review ⇄ Awaiting contractor → Resolved
@@ -123,18 +135,33 @@ Anything not yet proven is marked honestly below.
   acknowledge → internal note → contractor view → test clock → sweep →
   dashboard). No browser was available in this build session.
 
-## Deployment — ⏳ In progress
+## Deployment — ✅ Live (fix pass 6 deployed 1 Dec 2026 16:15 IST, commit `7c62417`)
 - `docker-compose.yml` (db + api + web): YAML validated; **not booted** —
   no Docker daemon in this VM.
-- GitHub repo + hosted deploy: attempted next; see the final report for the
-  live URLs or the exact blocker.
+- GitHub repo https://github.com/yadavshruti6/rodic-grievance-redressal ·
+  live app https://rodic-grievance-redressal.vercel.app/ · live API
+  https://rodic-grievance-redressal.onrender.com — all healthy and
+  live-verified after the fix-pass-6 deploy. Fix pass 7 is tested locally
+  and awaiting its push + live re-verification.
 
 ## Honest gaps (do not claim these as done)
 1. No live-browser visual QA of the UI yet.
 2. `docker compose up` not executed end-to-end (no Docker in this VM).
 3. Hosted deployment pending (GitHub + Render/Vercel attempt next).
-4. Demo auth is SHA-256 + `rodic123` for all seed accounts — fine for the
-   case study, must become bcrypt + real secrets before any production use.
+4. Demo auth is bcrypt-hashed now (fix pass 7) with login rate limiting,
+   but the password is still the shared `rodic123` for all seed accounts,
+   the token lives in localStorage, and CORS is open — fine for the case
+   study, must become real per-user secrets before any production use.
+
+## Fix pass 7 (1 Dec 2026 evening)
+- Awaiting-contractor nudge (3+ working days, exactly-once), breach as a
+  first-class UI status (filter + badge), list pagination (20/page),
+  audit rows for attachment uploads + admin config changes
+  (`GET /api/admin/audit`, Admin audit tab), routing validation (null
+  L2/L3 refused), bcrypt password hashing with transparent legacy upgrade
+  + login rate limiting, one-off datafix script deleted.
+- Suite now **82/82 backend + 19/19 frontend** (was 71/71 + 17/17).
+  Live re-verification of fix pass 7 is still owed after its push.
 
 ## Verification note (30 Nov 2026, post-build audit)
 - First full test run after the build: **25/27 passing**. The 2 failures were the two most important behaviours — SLA deadlines and clock pause.

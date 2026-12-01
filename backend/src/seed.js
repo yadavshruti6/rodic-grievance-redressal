@@ -27,7 +27,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createHash } from 'node:crypto';
+import { hashPassword } from './auth.js';
 import { pool } from './db.js';
 import {
   addWorkingDays,
@@ -43,7 +43,7 @@ import {
 import { initialDeadlines } from './services/sla.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const hash = (p) => createHash('sha256').update(p).digest('hex');
+// Fix pass 7: demo passwords are bcrypt-hashed (see src/auth.js).
 
 function subtractWorkingDays(key, n, holidays) {
   let cur = key;
@@ -116,7 +116,7 @@ async function main() {
       const { rows: [r] } = await client.query(
         `INSERT INTO users (name, email, password_hash, role, company_id)
          VALUES ($1, $2, $3, $4, $5) RETURNING id`,
-        [name, email, hash('rodic123'), role, company ? companyIds[company] : null]);
+        [name, email, await hashPassword('rodic123'), role, company ? companyIds[company] : null]);
       users[email] = r.id;
       return r.id;
     };

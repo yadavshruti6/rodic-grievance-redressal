@@ -296,6 +296,10 @@ export default function GrievanceDetail({ user, id, onBack, onOpen, onNotFound }
         <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
           <LevelBadge level={g.level} breached={g.breached} />
           <StatusBadge status={g.status} />
+          {/* Fix pass 7: breach as a first-class status — the badge sits
+              next to the status, so a breached case is unmistakable even
+              where the level badge is not in view. */}
+          {g.breached && <span className="badge b-breached">Breached</span>}
           <button className="btn ghost small" onClick={downloadLetter}>Acknowledgement (PDF)</button>
         </div>
       </div>

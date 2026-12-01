@@ -1,6 +1,11 @@
 import { useEffect, useState, useCallback, useRef } from 'react';
-import { cachedApi, fmtDay, getToken, apiUrl, CATEGORIES, STATUSES } from '../api.js';
+import { cachedApi, fmtDay, getToken, apiUrl, buildGrievanceQuery, CATEGORIES, STATUSES } from '../api.js';
 import { Spinner, EmptyState, StatusBadge, LevelBadge, CategoryLabel } from '../components.jsx';
+
+// Fix pass 7: the list is paginated (20 rows per page). The demo dataset
+// fits on one page today, but the list used to cap silently at 200 rows
+// with no way to see the rest.
+const PAGE_SIZE = 20;
 
 const AGE_BUCKETS = {
   '0–7 days': [0, 7],
@@ -20,8 +25,17 @@ export default function Grievances({ user, preset, onOpen, onNew }) {
   const [ageBucket, setAgeBucket] = useState(preset?.ageBucket || '');
   const [packages, setPackages] = useState([]);
   const [packageId, setPackageId] = useState('');
+  // Fix pass 7: breach filter + pagination state.
+  const [breachedOnly, setBreachedOnly] = useState(false);
+  const [page, setPage] = useState(1);
+  const [total, setTotal] = useState(0);
+  const [totalPages, setTotalPages] = useState(1);
   const [refreshing, setRefreshing] = useState(false);
   const hasRows = useRef(false);
+
+  // Changing any filter restarts the list at page 1 — a page-5 filter
+  // that only has one page of results would otherwise show an empty list.
+  const setFilter = (setter, value) => { setter(value); setPage(1); };
 
   // Defect 8: previously every keystroke/filter change set loading=true and
   // replaced the whole list with a full "Loading grievances…" skeleton for
@@ -33,22 +47,30 @@ export default function Grievances({ user, preset, onOpen, onNew }) {
     else setRefreshing(true);
     setError('');
     try {
-      const params = new URLSearchParams();
-      if (status) params.set('status', status);
-      if (category) params.set('category', category);
-      if (level) params.set('level', level);
-      if (packageId) params.set('package_id', packageId);
-      if (q.trim()) params.set('q', q.trim());
-      const data = await cachedApi(`/api/grievances?${params.toString()}`, 30000);
+      const query = buildGrievanceQuery({
+        status, category, level, packageId, q, breached: breachedOnly,
+        page, pageSize: PAGE_SIZE,
+      });
+      const data = await cachedApi(`/api/grievances?${query}`, 30000);
       hasRows.current = true;
-      setRows(Array.isArray(data) ? data : []);
+      // The API returns a page envelope when page/page_size are sent;
+      // accept the legacy bare array too (older backends, tests).
+      if (Array.isArray(data)) {
+        setRows(data);
+        setTotal(data.length);
+        setTotalPages(1);
+      } else {
+        setRows(Array.isArray(data.rows) ? data.rows : []);
+        setTotal(data.total ?? 0);
+        setTotalPages(data.total_pages ?? 1);
+      }
     } catch (err) {
       setError(err.message || 'Could not load grievances');
     } finally {
       setLoading(false);
       setRefreshing(false);
     }
-  }, [status, category, level, packageId, q]);
+  }, [status, category, level, packageId, q, breachedOnly, page]);
 
   useEffect(() => {
     cachedApi('/api/packages', 300000).then(setPackages).catch(() => setPackages([]));
@@ -75,8 +97,9 @@ export default function Grievances({ user, preset, onOpen, onNew }) {
 
   const clearFilters = () => {
     setQ(''); setStatus(''); setCategory(''); setLevel(''); setAgeBucket(''); setPackageId('');
+    setBreachedOnly(false); setPage(1);
   };
-  const anyFilter = q || status || category || level || ageBucket || packageId;
+  const anyFilter = q || status || category || level || ageBucket || packageId || breachedOnly;
 
   // Stretch (1 Dec 2026): Excel register export — public fields only.
   const exportRegister = async () => {
@@ -122,35 +145,45 @@ export default function Grievances({ user, preset, onOpen, onNew }) {
         <div className="filters">
           <div className="field" style={{ flex: 2, minWidth: 260 }}>
             <label htmlFor="f-q">Search</label>
-            <input id="f-q" value={q} onChange={(e) => setQ(e.target.value)}
+            <input id="f-q" value={q} onChange={(e) => setFilter(setQ, e.target.value)}
               placeholder="Search number or subject" />
           </div>
           <div className="field">
             <label htmlFor="f-status">Status</label>
-            <select id="f-status" value={status} onChange={(e) => setStatus(e.target.value)}>
+            <select id="f-status" value={status} onChange={(e) => setFilter(setStatus, e.target.value)}>
               <option value="">All statuses</option>
               {STATUSES.map((s) => <option key={s} value={s}>{s}</option>)}
             </select>
           </div>
           <div className="field">
             <label htmlFor="f-cat">Category</label>
-            <select id="f-cat" value={category} onChange={(e) => setCategory(e.target.value)}>
+            <select id="f-cat" value={category} onChange={(e) => setFilter(setCategory, e.target.value)}>
               <option value="">All categories</option>
               {Object.entries(CATEGORIES).map(([k, v]) => <option key={k} value={k}>{v}</option>)}
             </select>
           </div>
           <div className="field">
             <label htmlFor="f-level">Level</label>
-            <select id="f-level" value={level} onChange={(e) => setLevel(e.target.value)}>
+            <select id="f-level" value={level} onChange={(e) => setFilter(setLevel, e.target.value)}>
               <option value="">All levels</option>
               <option value="1">Level 1</option>
               <option value="2">Level 2</option>
               <option value="3">Level 3</option>
             </select>
           </div>
+          {/* Fix pass 7: breach is a first-class filter — the API's
+              ?breached=true. The Level column already shows "Breached"
+              instead of the level; this filter finds them directly. */}
+          <div className="field" style={{ justifyContent: 'flex-end' }}>
+            <label style={{ display: 'flex', gap: 8, alignItems: 'center', fontWeight: 500, color: 'var(--text)', paddingTop: 22 }}>
+              <input type="checkbox" style={{ width: 'auto' }} checked={breachedOnly}
+                onChange={(e) => setFilter(setBreachedOnly, e.target.checked)} />
+              Breached only
+            </label>
+          </div>
           <div className="field">
             <label htmlFor="f-age">Ageing bucket</label>
-            <select id="f-age" value={ageBucket} onChange={(e) => setAgeBucket(e.target.value)}>
+            <select id="f-age" value={ageBucket} onChange={(e) => setFilter(setAgeBucket, e.target.value)}>
               <option value="">Any age</option>
               {Object.keys(AGE_BUCKETS).map((b) => <option key={b} value={b}>{b}</option>)}
             </select>
@@ -158,7 +191,7 @@ export default function Grievances({ user, preset, onOpen, onNew }) {
           {packages.length > 0 && (
             <div className="field">
               <label htmlFor="f-pkg">Package</label>
-              <select id="f-pkg" value={packageId} onChange={(e) => setPackageId(e.target.value)}>
+              <select id="f-pkg" value={packageId} onChange={(e) => setFilter(setPackageId, e.target.value)}>
                 <option value="">All packages</option>
                 {packages.map((p) => <option key={p.id} value={p.id}>{p.code} — {p.name}</option>)}
               </select>
@@ -194,7 +227,13 @@ export default function Grievances({ user, preset, onOpen, onNew }) {
                     <td><CategoryLabel category={g.category} /></td>
                     <td>{g.package_code}</td>
                     <td><LevelBadge level={g.level} breached={g.breached} /></td>
-                    <td><StatusBadge status={g.status} /></td>
+                    {/* Fix pass 7: breach is shown as its own badge next to
+                        the status, not only by replacing the level — a
+                        breached case reads "Breached" in both columns. */}
+                    <td><span style={{ display: 'inline-flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
+                      <StatusBadge status={g.status} />
+                      {g.breached && <span className="badge b-breached">Breached</span>}
+                    </span></td>
                     <td className="num">{g.age_working_days != null ? `${g.age_working_days} wd` : '—'}</td>
                     <td className="num">{fmtDay(g.resolve_deadline)}</td>
                     <td><button className="btn ghost small" onClick={(e) => { e.stopPropagation(); onOpen(g.id, g.number); }}>Open →</button></td>
@@ -203,9 +242,28 @@ export default function Grievances({ user, preset, onOpen, onNew }) {
               </tbody>
             </table>
           </div>
-          <p className="muted" style={{ padding: '8px 4px 4px' }}>
-            Showing{' '}{visible.length}{' '}grievance{visible.length === 1 ? '' : 's'}{' '}· ages and deadlines in working days (IST).
-          </p>
+          {/* Fix pass 7: pagination. The ageing bucket is applied
+              client-side to the loaded page only — with 20 rows per page
+              and a demo dataset of 8 grievances the whole list is one
+              page, so the bucket sees everything; a server-side age
+              filter is the follow-up if the dataset grows. */}
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, flexWrap: 'wrap', padding: '8px 4px 4px' }}>
+            <p className="muted" style={{ margin: 0 }}>
+              {ageBucket
+                ? <>Showing{' '}{visible.length}{' '}of{' '}{rows.length}{' '}on this page (age filter applies to the loaded page)</>
+                : total > 0
+                  ? <>Showing{' '}{(page - 1) * PAGE_SIZE + 1}–{Math.min(page * PAGE_SIZE, total)}{' '}of{' '}{total}{' '}grievance{total === 1 ? '' : 's'}</>
+                  : <>Showing{' '}{visible.length}{' '}grievance{visible.length === 1 ? '' : 's'}</>}
+              {' '}· ages and deadlines in working days (IST).
+            </p>
+            {totalPages > 1 && (
+              <div className="btn-row" style={{ margin: 0 }}>
+                <button className="btn ghost small" disabled={page <= 1} onClick={() => setPage((p) => Math.max(1, p - 1))}>← Prev</button>
+                <span className="muted" style={{ alignSelf: 'center' }}>Page {page} of {totalPages}</span>
+                <button className="btn ghost small" disabled={page >= totalPages} onClick={() => setPage((p) => Math.min(totalPages, p + 1))}>Next →</button>
+              </div>
+            )}
+          </div>
         </div>
       )}
     </>

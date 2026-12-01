@@ -176,7 +176,9 @@ describe('sweep endpoint cron auth', () => {
     const body = await r.json();
     // Fix pass 3: the sweep result also reports `checked` (grievances
     // examined in this pass) — 0 here, the test DB has no grievances.
-    assert.deepEqual(body, { escalated: [], breached: [], autoClosed: [], checked: 0, skipped: 0 });
+    // Fix pass 7: it also reports `nudged` (awaiting-contractor
+    // reminders sent) — empty here.
+    assert.deepEqual(body, { escalated: [], breached: [], autoClosed: [], nudged: [], checked: 0, skipped: 0 });
   });
 
   it('still accepts an admin session and still rejects non-admins', async () => {

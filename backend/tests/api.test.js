@@ -680,4 +680,146 @@ describe('grievance API', () => {
       process.env.NODE_ENV = prev;
     }
   });
+
+  // ---- fix pass 7 ------------------------------------------------------
+
+  it('paginates the grievance list, and stays a bare array without page params', async () => {
+    // Three fresh grievances so there is more than one page.
+    for (let i = 1; i <= 3; i++) {
+      const r = await api('/api/grievances', json('POST', contractorToken, {
+        package_id: ids.package, category: 'payment_delay',
+        subject: `Pagination probe ${i} — bill unpaid`,
+        description: 'Pagination probe.', confirm_duplicate: true,
+      }));
+      await expectStatus(r, 201, `pagination probe ${i}`);
+    }
+    // No pagination params: the old bare-array response, unchanged.
+    const all = await (await api('/api/grievances', json('GET', contractorToken))).json();
+    assert.ok(Array.isArray(all), 'no page params must return a bare array');
+    assert.ok(all.length >= 3);
+
+    const page1 = await (await api('/api/grievances?page=1&page_size=2', json('GET', contractorToken))).json();
+    assert.equal(page1.rows.length, 2);
+    assert.equal(page1.total, all.length, 'total must count every matching row');
+    assert.equal(page1.page, 1);
+    assert.equal(page1.page_size, 2);
+    assert.equal(page1.total_pages, Math.ceil(all.length / 2));
+    // Walking every page covers exactly the unpaginated list (order aside).
+    const collected = [...page1.rows];
+    for (let p = 2; p <= page1.total_pages; p++) {
+      const pg = await (await api(`/api/grievances?page=${p}&page_size=2`, json('GET', contractorToken))).json();
+      assert.equal(pg.page, p);
+      assert.equal(pg.total, all.length);
+      collected.push(...pg.rows);
+    }
+    assert.equal(collected.length, all.length);
+    const seen = new Set(collected.map((g) => g.id));
+    assert.equal(seen.size, all.length);
+    assert.ok(all.every((g) => seen.has(g.id)));
+
+    const beyond = await (await api(`/api/grievances?page=${page1.total_pages + 1}&page_size=2`, json('GET', contractorToken))).json();
+    assert.deepEqual(beyond.rows, []);
+    assert.equal(beyond.total, all.length);
+
+    for (const bad of ['page=0', 'page=-1', 'page=abc', 'page_size=0', 'page_size=101', 'page_size=abc']) {
+      const r = await api(`/api/grievances?${bad}`, json('GET', contractorToken));
+      assert.equal(r.status, 400, `${bad} must be rejected`);
+    }
+  });
+
+  it('filters the list by breached status', async () => {
+    await pool.query('UPDATE grievances SET breached = TRUE WHERE id = $1', [grievanceId]);
+    const only = await (await api('/api/grievances?breached=true', json('GET', contractorToken))).json();
+    assert.ok(only.length >= 1);
+    assert.ok(only.every((g) => g.breached === true), 'every row must be breached');
+    assert.ok(only.some((g) => g.id === grievanceId));
+    const clean = await (await api('/api/grievances?breached=false', json('GET', contractorToken))).json();
+    assert.ok(clean.every((g) => g.breached === false), 'no breached row may leak in');
+    assert.ok(!clean.some((g) => g.id === grievanceId));
+    const bad = await api('/api/grievances?breached=maybe', json('GET', contractorToken));
+    assert.equal(bad.status, 400);
+  });
+
+  it('refuses routing rules with a null L2 or L3 officer', async () => {
+    const admin = await login('admin@test.demo');
+    const base = {
+      category: 'other', package_id: ids.package,
+      level1_officer_id: ids.l1, level2_officer_id: ids.l2, level3_officer_id: ids.l3,
+    };
+    const noL2 = await api('/api/admin/routing', json('POST', admin, { ...base, level2_officer_id: undefined }));
+    assert.equal(noL2.status, 400);
+    assert.match((await noL2.json()).error, /level2_officer_id and level3_officer_id are required/);
+    const noL3 = await api('/api/admin/routing', json('POST', admin, { ...base, level3_officer_id: undefined }));
+    assert.equal(noL3.status, 400);
+    const ghost = await api('/api/admin/routing', json('POST', admin, { ...base, level2_officer_id: 999999 }));
+    assert.equal(ghost.status, 400);
+    const ok = await api('/api/admin/routing', json('POST', admin, base));
+    await expectStatus(ok, 201, 'complete officer chain saves fine');
+  });
+
+  it('writes audit rows for attachment uploads, and hides internal ones from contractors', async () => {
+    const upload = async (token, filename, internal) => {
+      const form = new FormData();
+      form.append('file', new Blob(['audit probe'], { type: 'text/plain' }), filename);
+      form.append('is_internal', String(internal));
+      return fetch(`http://127.0.0.1:${port}/api/grievances/${grievanceId}/attachments`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}` },
+        body: form,
+      });
+    };
+    const pub = await upload(officerToken, 'public-audit.txt', false);
+    await expectStatus(pub, 201, 'public upload');
+    const priv = await upload(officerToken, 'internal-audit.txt', true);
+    await expectStatus(priv, 201, 'internal upload');
+
+    const adminAudit = await (await api(`/api/grievances/${grievanceId}/audit`, json('GET', await login('admin@test.demo')))).json();
+    const pubRow = adminAudit.find((a) => a.action === 'attachment_uploaded' && a.new_value === 'public-audit.txt');
+    assert.ok(pubRow, 'officer audit must show the public upload');
+    assert.equal(pubRow.field, 'attachment');
+    const privRow = adminAudit.find((a) => a.action === 'attachment_uploaded' && a.new_value === 'internal-audit.txt');
+    assert.ok(privRow, 'officer audit must show the internal upload');
+    assert.equal(privRow.field, 'internal attachment');
+
+    const contractorAudit = await (await api(`/api/grievances/${grievanceId}/audit`, json('GET', contractorToken))).json();
+    assert.ok(contractorAudit.some((a) => a.action === 'attachment_uploaded' && a.new_value === 'public-audit.txt'),
+      'contractor audit must show the public upload');
+    assert.ok(!contractorAudit.some((a) => a.new_value === 'internal-audit.txt'),
+      'contractor audit must never mention the internal upload');
+    assert.ok(!contractorAudit.some((a) => a.field && String(a.field).toLowerCase().includes('internal')),
+      'no internal field may leak to the contractor');
+  });
+
+  it('records admin config changes in the audit trail (admin-only endpoint)', async () => {
+    const admin = await login('admin@test.demo');
+    const u = await api('/api/admin/users', json('POST', admin, {
+      name: 'Audit User', email: 'audit-user@test.demo', role: 'officer_l1',
+    }));
+    await expectStatus(u, 201, 'create audit user');
+    const p = await api('/api/admin/packages', json('POST', admin, { code: 'PKG-AUDIT', name: 'Audit Package' }));
+    await expectStatus(p, 201, 'create audit package');
+    const r = await api('/api/admin/routing', json('POST', admin, {
+      category: 'drawing_approval_delay', package_id: ids.package,
+      level1_officer_id: ids.l1, level2_officer_id: ids.l2, level3_officer_id: ids.l3,
+    }));
+    await expectStatus(r, 201, 'create audit routing rule');
+
+    const rows = await (await api('/api/admin/audit', json('GET', admin))).json();
+    assert.ok(Array.isArray(rows));
+    const userRow = rows.find((a) => a.action === 'admin_user_created');
+    assert.ok(userRow, 'user creation must be audited');
+    assert.match(userRow.new_value, /audit-user@test\.demo/);
+    assert.ok(rows.some((a) => a.action === 'admin_package_created' && a.new_value.includes('PKG-AUDIT')));
+    assert.ok(rows.some((a) => a.action === 'admin_routing_rule_created'));
+    assert.ok(rows.every((a) => a.actor_name), 'audit rows carry the actor name');
+
+    // The rows belong to no grievance (scope 'admin', grievance_id NULL).
+    const { rows: dbRows } = await pool.query(
+      "SELECT grievance_id, scope FROM audit_log WHERE action LIKE 'admin_%'");
+    assert.ok(dbRows.length >= 3);
+    assert.ok(dbRows.every((a) => a.grievance_id === null && a.scope === 'admin'));
+
+    const forbidden = await api('/api/admin/audit', json('GET', contractorToken));
+    assert.equal(forbidden.status, 403, 'contractors must not read the admin audit');
+  });
 });

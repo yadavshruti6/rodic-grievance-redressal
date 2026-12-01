@@ -107,3 +107,39 @@ describe('cachedApi user scoping (fix pass 3)', () => {
     assert.equal(apiUrl('/api/grievances/export.xlsx'), '/api/grievances/export.xlsx');
   });
 });
+
+describe('buildGrievanceQuery (fix pass 7)', () => {
+  it('builds the full filter + pagination query', async () => {
+    const { buildGrievanceQuery } = await import('./api.js');
+    const q = buildGrievanceQuery({
+      status: 'Under review', category: 'payment_delay', level: 2,
+      packageId: 3, q: 'GRV-2026-0001', breached: true, page: 2, pageSize: 20,
+    });
+    const params = new URLSearchParams(q);
+    assert.equal(params.get('status'), 'Under review');
+    assert.equal(params.get('category'), 'payment_delay');
+    assert.equal(params.get('level'), '2');
+    assert.equal(params.get('package_id'), '3');
+    assert.equal(params.get('q'), 'GRV-2026-0001');
+    assert.equal(params.get('breached'), 'true');
+    assert.equal(params.get('page'), '2');
+    assert.equal(params.get('page_size'), '20');
+  });
+
+  it('omits empty filters, and sends no pagination params unless asked', async () => {
+    const { buildGrievanceQuery } = await import('./api.js');
+    // No pagination params: the API returns the legacy bare array — the
+    // deep-link resolver in GrievanceDetail depends on that shape.
+    assert.equal(buildGrievanceQuery({}), '');
+    assert.equal(buildGrievanceQuery({ status: '', q: '   ', breached: false }), '');
+    assert.equal(
+      buildGrievanceQuery({ status: 'Submitted', page: 1, pageSize: 20 }),
+      'status=Submitted&page=1&page_size=20',
+    );
+    // A search term is trimmed; breached=false sends nothing.
+    assert.equal(
+      buildGrievanceQuery({ q: '  bill unpaid ', breached: false }),
+      'q=bill+unpaid',
+    );
+  });
+});

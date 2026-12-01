@@ -123,15 +123,17 @@ function visibleNotes(notes, viewer) {
   if (viewer.role === 'contractor') return notes.filter((n) => !n.is_internal);
   return notes;
 }
-/** Audit rows a contractor may see: internal-note entries are removed
- * ENTIRELY (defect 2) — existence, author and time must never leak.
- * The audit row for an internal note is written with field='internal note'
- * (see the notes route); officers/admins still see the full trail. */
+/** Audit rows a contractor may see: internal-note AND internal-attachment
+ * entries are removed ENTIRELY (defect 2) — existence, author and time
+ * must never leak. The audit row for an internal note is written with
+ * field='internal note' (see the notes route) and for an internal
+ * attachment with field='internal attachment' (see the attachments
+ * route); officers/admins still see the full trail. */
 function visibleAudit(rows, viewer) {
   if (viewer.role !== 'contractor') return rows;
   return rows
     .filter(
-      (a) => !(a.action === 'note_added' && a.field && a.field.toLowerCase().includes('internal'))
+      (a) => !(a.field && a.field.toLowerCase().includes('internal'))
     )
     // Defect 7 (1 Dec 2026): internal DB column names (resolve_deadline,
     // breached, level, …) used to reach the contractor's screen AND the
@@ -160,6 +162,10 @@ const CONTRACTOR_FIELD_LABELS = {
   total_paused_working_days: 'Paused working days',
   note: 'Note',
   'internal note': 'Note',
+  attachment: 'Attachment',
+  'internal attachment': 'Attachment',
+  paused_working_days: 'Paused working days',
+  reminder: 'Reminder',
 };
 function visibleAttachments(atts, viewer) {
   if (viewer.role === 'contractor') return atts.filter((a) => !a.is_internal);
@@ -238,21 +244,68 @@ router.get('/', requireAuth, async (req, res, next) => {
       params.push(`%${req.query.q}%`);
       where += ` AND (g.subject ILIKE $${params.length} OR g.number ILIKE $${params.length})`;
     }
-    const { rows } = await pool.query(
-      `SELECT g.*, p.code AS package_code, c.name AS company_name,
+    // Fix pass 7: breach is a first-class filter — `?breached=true` lists
+    // only breached grievances (the list page has a "Breached only"
+    // checkbox for it). Anything other than 'true'/'false' is a 400.
+    if (req.query.breached !== undefined) {
+      if (req.query.breached !== 'true' && req.query.breached !== 'false') {
+        return res.status(400).json({ error: "breached must be 'true' or 'false'" });
+      }
+      params.push(req.query.breached === 'true');
+      where += ` AND g.breached = $${params.length}`;
+    }
+    // Fix pass 7: pagination. When `page` or `page_size` is given, the
+    // response is a page envelope { rows, total, page, page_size,
+    // total_pages }; without them the response stays a bare array (capped
+    // at 200 rows) so existing callers — the deep-link resolver in the
+    // detail page, the export, the tests — keep working unchanged.
+    const paginated = req.query.page !== undefined || req.query.page_size !== undefined;
+    let page = 1;
+    let pageSize = 50;
+    if (paginated) {
+      if (req.query.page !== undefined) {
+        if (!/^\d+$/.test(req.query.page) || Number(req.query.page) < 1) {
+          return res.status(400).json({ error: 'page must be an integer >= 1' });
+        }
+        page = Number(req.query.page);
+      }
+      if (req.query.page_size !== undefined) {
+        if (!/^\d+$/.test(req.query.page_size)
+            || Number(req.query.page_size) < 1 || Number(req.query.page_size) > 100) {
+          return res.status(400).json({ error: 'page_size must be an integer between 1 and 100' });
+        }
+        pageSize = Number(req.query.page_size);
+      }
+    }
+    const baseQuery = `SELECT g.*, p.code AS package_code, c.name AS company_name,
               u.name AS raised_by_name
          FROM grievances g
          JOIN packages p ON p.id = g.package_id
          JOIN companies c ON c.id = g.company_id
          JOIN users u ON u.id = g.raised_by_id
          ${where}
-        ORDER BY g.created_at DESC
-        LIMIT 200`,
-      params
-    );
+        ORDER BY g.created_at DESC`;
     const now = await getNow(pool);
     const holidays = await loadHolidays(pool);
-    res.json(rows.map((g) => serialize(g, req.user, now, holidays)));
+    if (!paginated) {
+      const { rows } = await pool.query(`${baseQuery} LIMIT 200`, params);
+      return res.json(rows.map((g) => serialize(g, req.user, now, holidays)));
+    }
+    const { rows: [{ total }] } = await pool.query(
+      `SELECT COUNT(*)::int AS total FROM grievances g ${where}`, params
+    );
+    const offset = (page - 1) * pageSize;
+    const { rows } = await pool.query(
+      `${baseQuery} LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
+      [...params, pageSize, offset]
+    );
+    res.json({
+      rows: rows.map((g) => serialize(g, req.user, now, holidays)),
+      total,
+      page,
+      page_size: pageSize,
+      total_pages: Math.max(1, Math.ceil(total / pageSize)),
+    });
   } catch (err) { next(err); }
 });
 
@@ -889,6 +942,13 @@ router.post('/:id/attachments', requireAuth, upload.single('file'), async (req, 
        VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING *`,
       [g.id, req.user.id, req.file.originalname, req.file.filename, req.file.mimetype, req.file.size, isInternal]
     );
+    // Fix pass 7: attachment uploads are audit rows now (previously an
+    // upload left no trace in the trail). The field names the visibility
+    // — 'internal attachment' for internal files — so visibleAudit()
+    // below can strip internal-upload entries from the contractor's view
+    // entirely, exactly like internal notes.
+    await audit(pool, g.id, req.user.id, 'attachment_uploaded',
+      isInternal ? 'internal attachment' : 'attachment', null, req.file.originalname);
     res.status(201).json(att);
   } catch (err) { next(err); }
 });

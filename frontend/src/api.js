@@ -139,3 +139,23 @@ export const CATEGORIES = {
 };
 
 export const STATUSES = ['Submitted', 'Acknowledged', 'Under review', 'Awaiting contractor', 'Resolved', 'Closed', 'Reopened'];
+
+/** Build the grievance-list query string (fix pass 7). Pure function,
+ * unit-tested in api.test.js — the list page calls this instead of
+ * hand-building URLSearchParams. Pagination params are only sent when
+ * the caller asks for a page: without them the API returns the legacy
+ * bare array (the deep-link resolver in GrievanceDetail relies on it).
+ * `breached: true` adds `breached=true` (the "Breached only" checkbox);
+ * `breached: false` sends nothing, so the filter is simply off. */
+export function buildGrievanceQuery({ status, category, level, packageId, q, breached, page, pageSize } = {}) {
+  const params = new URLSearchParams();
+  if (status) params.set('status', status);
+  if (category) params.set('category', category);
+  if (level) params.set('level', String(level));
+  if (packageId) params.set('package_id', String(packageId));
+  if (q && String(q).trim()) params.set('q', String(q).trim());
+  if (breached === true) params.set('breached', 'true');
+  if (page != null) params.set('page', String(page));
+  if (pageSize != null) params.set('page_size', String(pageSize));
+  return params.toString();
+}
