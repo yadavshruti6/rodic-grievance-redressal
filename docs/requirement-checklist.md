@@ -225,10 +225,41 @@ Anything not yet proven is marked honestly below.
   reference named; contractor delete 403); frontend 19 → 21 (new
   `fetchAdminAudit` tests: hits the endpoint, refetches on every call).
 - Suite now **86/86 backend + 21/21 frontend** (was 85/85 + 19/19).
-  Live verification of fix pass 9 is owed after its push + Render
-  redeploy: delete PKG-TEST8 and PKG-TEST7 from the live UI and confirm
-  they leave the list and the Routing dropdown; add a package live and
-  watch the Admin audit tab show it without a reload.
+  Live verification of fix pass 9 (19:40–19:46 IST 1 Dec) FAILED on
+  the delete half (1 of 3 checks passed): the audit live-refresh PASSED
+  — PKG-TEST9, added live at 19:41 IST, appeared in the Admin audit
+  tab without a reload — but the Delete button did NOTHING (8 clicks
+  on PKG-TEST8, no dialog, no message, row persists; same on PKG-1).
+  PKG-TEST7 never existed in this build. Root cause: the native
+  `confirm()` call parks the renderer thread under automated/headless
+  browsers — fixed in fix pass 10 below.
+
+## Fix pass 10 (1 Dec 2026 night — in-app delete confirmation)
+- **Root cause (proved in chrome-headless-shell, not guessed).**
+  `deletePackage` / `deleteHoliday` gated the DELETE behind a native
+  `confirm()`. With no dialog handler attached the modal opens and the
+  renderer thread parks on it forever (a trivial `1+1` evaluate times
+  out until `Page.handleJavaScriptDialog`); with auto-dismiss the call
+  returns false. Either way the DELETE never fires, silently.
+- **Fix.** Confirmations are in-app React state (`pendingDelete` in
+  `pages/Admin.jsx`, `role="alertdialog"` modal); the table button only
+  arms the dialog, its Delete button issues the DELETE via new
+  `deleteAdminPackage` / `deleteAdminHoliday` helpers in `api.js`;
+  Cancel sends nothing; the row leaves the list only after the server
+  confirms. A guard test bans native dialogs from shipped frontend
+  sources. Holiday deletion fixed the same way (same pattern).
+- **Proof:** frontend 21 → 28 (7 new tests in
+  `src/delete-confirm.test.js`); backend unchanged 86/86; Vite build
+  passes. CDP run against a local fixed build: unreferenced PKG-TEST10
+  deleted (dialog shown, no native dialog, exactly 1 DELETE, row
+  removed, notice shown); Cancel → 0 DELETEs; referenced PKG-1 → 400
+  naming "7 routing rules and 4 grievances", error shown, row kept.
+- Suite now **86/86 backend + 28/28 frontend** (was 86/86 + 21/21).
+  Live re-verification owed after push + Render redeploy: delete
+  PKG-TEST8 and PKG-TEST9 from the live UI (list + Routing dropdown);
+  exercise the 400 path on a referenced package live. Score stays
+  96/100 (recording, mobile viewport, submission channel, DB expiry
+  30 Dec still open).
 
 ## Verification note (30 Nov 2026, post-build audit)
 - First full test run after the build: **25/27 passing**. The 2 failures were the two most important behaviours — SLA deadlines and clock pause.

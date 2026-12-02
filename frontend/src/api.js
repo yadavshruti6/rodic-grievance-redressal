@@ -76,6 +76,15 @@ export function getToken() { return token; }
  */
 export const fetchAdminAudit = () => api('/api/admin/audit');
 
+/**
+ * Admin package / holiday deletion (fix pass 10). Thin wrappers so the
+ * request shape (DELETE + URL-encoded identifier) and the server's
+ * error text — e.g. the 400 naming the routing rules that still use a
+ * package — are unit-tested in delete-confirm.test.js.
+ */
+export const deleteAdminPackage = (code) => api(`/api/admin/packages/${encodeURIComponent(code)}`, { method: 'DELETE' });
+export const deleteAdminHoliday = (id) => api(`/api/admin/holidays/${id}`, { method: 'DELETE' });
+
 export async function api(path, { method = 'GET', body, form } = {}) {
   const headers = {};
   if (token) headers.Authorization = `Bearer ${token}`;

@@ -1,5 +1,5 @@
 import { useEffect, useState, useCallback } from 'react';
-import { api, fetchAdminAudit, getLastServerTime, fmtDate, fmtDay, CATEGORIES, roleLabel } from '../api.js';
+import { api, fetchAdminAudit, deleteAdminPackage, deleteAdminHoliday, getLastServerTime, fmtDate, fmtDay, CATEGORIES, roleLabel } from '../api.js';
 import { Spinner, EmptyState } from '../components.jsx';
 
 /** Format a Date as a `datetime-local` value in IST (for the test-clock input). */
@@ -60,6 +60,15 @@ export default function Admin() {
   const [pkgForm, setPkgForm] = useState({ code: '', name: '' });
   const [clockForm, setClockForm] = useState({ enabled: false, value: '' });
   const [busy, setBusy] = useState(false);
+  // Fix pass 10: delete confirmations used to be native confirm() calls.
+  // A native confirm is inert under automated/headless browsers — the
+  // live verification (1 Dec 2026) proved it: the modal opens with no
+  // handler attached, the renderer thread parks on it forever, and the
+  // DELETE never fires (8 clicks, no dialog, no message, row persists).
+  // Confirmations are in-app React state now, so they work in every
+  // browser and need no native-dialog handler. { kind: 'package', code }
+  // or { kind: 'holiday', id, label }.
+  const [pendingDelete, setPendingDelete] = useState(null);
   // Defect 17, fixed 1 Dec 2026: the server's current time used to come
   // from the HTTP Date header of the last API response (api.js captures
   // it) — but browsers cannot read that header cross-origin, so the
@@ -163,14 +172,12 @@ export default function Admin() {
     } catch (err) { setError(err.message); } finally { setBusy(false); }
   };
 
-  const deleteHoliday = async (id) => {
-    if (!window.confirm('Delete this holiday? Future SLA calculations will treat it as a working day.')) return;
-    setBusy(true);
-    try {
-      await api(`/api/admin/holidays/${id}`, { method: 'DELETE' });
-      setHolidays((prev) => prev.filter((h) => h.id !== id));
-      setNotice('Holiday deleted.');
-    } catch (err) { setError(err.message); } finally { setBusy(false); }
+  // Fix pass 10: opening the in-app confirm dialog (see pendingDelete
+  // above). The DELETE itself only fires from confirmPendingDelete, after
+  // the admin presses Delete in the dialog — never from the table button.
+  const deleteHoliday = (id) => {
+    const h = holidays.find((x) => x.id === id);
+    setPendingDelete({ kind: 'holiday', id, label: h ? `${h.label} (${h.day})` : `holiday ${id}` });
   };
 
   // Fix pass 6: the Admin screen could only READ users and packages — the
@@ -210,16 +217,36 @@ export default function Admin() {
   };
 
   // Fix pass 9: Admin can delete a package the UI could only create.
+  // Fix pass 10: the confirm is an in-app dialog now (pendingDelete) —
+  // the native confirm() parked the renderer thread under automated/headless
+  // browsers and the DELETE never fired (live-verified 1 Dec 2026).
   // The server refuses (400) a package still named by a routing rule or
   // a grievance and says which — that message is shown as the error.
-  const deletePackage = async (code) => {
-    if (!window.confirm(`Delete package ${code}? This cannot be undone.`)) return;
+  const deletePackage = (code) => {
+    setPendingDelete({ kind: 'package', code });
+  };
+
+  // The single place a delete DELETE is issued, after the admin confirms
+  // in the in-app dialog. A 400 (package still referenced) surfaces the
+  // server's message naming the rule/grievance; the dialog closes so the
+  // error is readable, and the row stays — nothing is removed locally
+  // until the server confirms the deletion.
+  const confirmPendingDelete = async () => {
+    const target = pendingDelete;
+    if (!target) return;
+    setPendingDelete(null);
     setBusy(true); setError(''); setNotice('');
     try {
-      await api(`/api/admin/packages/${encodeURIComponent(code)}`, { method: 'DELETE' });
-      setPackages((prev) => prev.filter((p) => p.code !== code));
-      setNotice(`Package ${code} deleted.`);
-      await refreshAudit();
+      if (target.kind === 'package') {
+        await deleteAdminPackage(target.code);
+        setPackages((prev) => prev.filter((p) => p.code !== target.code));
+        setNotice(`Package ${target.code} deleted.`);
+        await refreshAudit();
+      } else {
+        await deleteAdminHoliday(target.id);
+        setHolidays((prev) => prev.filter((h) => h.id !== target.id));
+        setNotice('Holiday deleted.');
+      }
     } catch (err) { setError(err.message); } finally { setBusy(false); }
   };
 
@@ -299,6 +326,29 @@ export default function Admin() {
 
       {error && <div className="err" role="alert">{error}</div>}
       {notice && <div className="ok" role="status">{notice}</div>}
+
+      {/* Fix pass 10: in-app delete confirmation. Rendered above the tabs
+          so it is visible whichever tab the delete came from. */}
+      {pendingDelete && (
+        <div className="modal-backdrop">
+          <div className="modal" role="alertdialog" aria-modal="true" aria-labelledby="delete-confirm-title">
+            <h3 id="delete-confirm-title">
+              {pendingDelete.kind === 'package'
+                ? `Delete package ${pendingDelete.code}?`
+                : `Delete ${pendingDelete.label}?`}
+            </h3>
+            <p>
+              {pendingDelete.kind === 'package'
+                ? 'This cannot be undone. The server will refuse if a routing rule or a grievance still uses this package.'
+                : 'Future SLA calculations will treat it as a working day.'}
+            </p>
+            <div className="btn-row">
+              <button className="btn danger" type="button" onClick={confirmPendingDelete} disabled={busy}>Delete</button>
+              <button className="btn ghost" type="button" onClick={() => setPendingDelete(null)} disabled={busy}>Cancel</button>
+            </div>
+          </div>
+        </div>
+      )}
 
       <div className="tabs" role="tablist">
         {[
@@ -402,7 +452,7 @@ export default function Admin() {
                   <tr key={h.id}>
                     <td className="num">{fmtDay(h.day)}</td>
                     <td>{h.label}</td>
-                    <td><button className="btn ghost small" onClick={() => deleteHoliday(h.id)} disabled={busy}>Delete</button></td>
+                    <td><button className="btn ghost small" type="button" onClick={() => deleteHoliday(h.id)} disabled={busy}>Delete</button></td>
                   </tr>
                 ))}
               </tbody>
@@ -592,7 +642,7 @@ export default function Admin() {
               <thead><tr><th>Code</th><th>Name</th><th>Action</th></tr></thead>
               <tbody>
                 {packages.map((p) => (
-                  <tr key={p.id}><td>{p.code}</td><td>{p.name}</td><td><button className="btn ghost small" onClick={() => deletePackage(p.code)} disabled={busy}>Delete</button></td></tr>
+                  <tr key={p.id}><td>{p.code}</td><td>{p.name}</td><td><button className="btn ghost small" type="button" onClick={() => deletePackage(p.code)} disabled={busy}>Delete</button></td></tr>
                 ))}
               </tbody>
             </table>
