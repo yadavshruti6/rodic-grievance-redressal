@@ -279,5 +279,11 @@ Anything not yet proven is marked honestly below.
 - List: Contractor / Original Deadline / Current Deadline / SLA Countdown
   columns + sorting + URL presets. Detail: SLA hero + L1→L2→L3 timeline.
 - Backend: one additive display field `sla_working_days_remaining`.
-- Suite now **86/86 backend + 38/38 frontend** (was 86/86 + 28/28).
+- Suite now **86/86 backend + 39/39 frontend** (was 86/86 + 28/28).
   Live verification owed after push + Vercel/Render redeploy.
+
+## Theme persistence fix (3 Dec 2026)
+- Live check caught: toggle switched the theme but localStorage was
+  never read/written (injectable-only signatures vs no-arg App calls).
+  Helpers now default to real localStorage; no-arg wiring test added.
+- Suite now **86/86 backend + 39/39 frontend** (was 86/86 + 38/38).

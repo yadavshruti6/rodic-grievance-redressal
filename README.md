@@ -16,7 +16,7 @@ an escalation happen in minutes instead of days.
 
 This project came together in a single focused build session — one overnight
 shift, start to finish. The brief landed in the evening; by the next morning
-there was a working portal, 86 backend + 38 frontend tests passing (after the 3 Dec 2026 redesign; 21 at first build), and a deployment plan. That pace
+there was a working portal, 86 backend + 39 frontend tests passing (after the 3 Dec 2026 redesign; 21 at first build), and a deployment plan. That pace
 was only possible because the hard part was done first: before writing any UI,
 the SLA rules were pinned down on paper — what counts as a working day, when
 the clock starts, when it pauses, and exactly what "escalate" means. The

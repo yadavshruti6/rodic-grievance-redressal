@@ -26,8 +26,12 @@ export function toggleTheme(current) {
   return resolveTheme(current) === 'dark' ? 'light' : 'dark';
 }
 
-/** Read the persisted preference from a storage-like object. */
-export function readStoredTheme(storage) {
+/**
+ * Read the persisted preference. Defaults to the browser's
+ * localStorage; a storage-like object may be injected (tests).
+ * No storage (Node, private mode) → the light default.
+ */
+export function readStoredTheme(storage = globalThis.localStorage) {
   try {
     return resolveTheme(storage?.getItem?.(STORAGE_KEY));
   } catch {
@@ -35,8 +39,12 @@ export function readStoredTheme(storage) {
   }
 }
 
-/** Persist the preference; failures (private mode, disabled storage) are silent. */
-export function writeStoredTheme(storage, theme) {
+/**
+ * Persist the preference; failures (private mode, disabled storage)
+ * are silent. Defaults to the browser's localStorage; a storage-like
+ * object may be injected as the second argument (tests).
+ */
+export function writeStoredTheme(theme, storage = globalThis.localStorage) {
   try {
     storage?.setItem?.(STORAGE_KEY, resolveTheme(theme));
   } catch {

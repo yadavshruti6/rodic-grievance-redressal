@@ -49,9 +49,9 @@ describe('readStoredTheme / writeStoredTheme — persistence', () => {
 
   it('round-trips: write then read returns the same theme', () => {
     const storage = memStorage();
-    writeStoredTheme(storage, 'dark');
+    writeStoredTheme('dark', storage);
     assert.equal(readStoredTheme(storage), 'dark');
-    writeStoredTheme(storage, 'light');
+    writeStoredTheme('light', storage);
     assert.equal(readStoredTheme(storage), 'light');
   });
 
@@ -61,6 +61,15 @@ describe('readStoredTheme / writeStoredTheme — persistence', () => {
       setItem: () => { throw new Error('denied'); },
     };
     assert.equal(readStoredTheme(broken), DEFAULT_THEME);
-    assert.doesNotThrow(() => writeStoredTheme(broken, 'dark'));
+    assert.doesNotThrow(() => writeStoredTheme('dark', broken));
+  });
+
+  it('defaults to the real localStorage when no storage is passed', () => {
+    // In Node there is no localStorage: a no-arg read is light and a
+    // no-arg write must not throw. (This is the App.jsx wiring — the
+    // 3 Dec live check caught that the old injectable-only signatures
+    // silently persisted nothing when called with no storage.)
+    assert.equal(readStoredTheme(), 'light');
+    assert.doesNotThrow(() => writeStoredTheme('dark'));
   });
 });
