@@ -287,3 +287,13 @@ Anything not yet proven is marked honestly below.
   never read/written (injectable-only signatures vs no-arg App calls).
   Helpers now default to real localStorage; no-arg wiring test added.
 - Suite now **86/86 backend + 39/39 frontend** (was 86/86 + 38/38).
+
+## Live verification of the redesign (3 Dec 2026)
+- Headless-Chrome CDP run vs the deployed frontend + backend: **14/14
+  checks PASS** — both demo logins, all 11 sidebar items (role-gated),
+  7 KPIs, donut + buckets + breach bars + avg resolution + oldest-open,
+  12-column list with live SLA countdowns, detail SLA hero + L1→L2→L3
+  timeline, dark mode on every surface + persistence after reload,
+  390px mobile with no overflow, contractor sees zero internal notes.
+- Backend field `sla_working_days_remaining` confirmed live (5 for
+  GRV-2026-0001). Theme persistence bug caught live and fixed (46e73ca).
