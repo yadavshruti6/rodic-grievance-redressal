@@ -1,6 +1,16 @@
 import { useEffect, useState, useCallback, useRef } from 'react';
 import { cachedApi, invalidateCache, fmtDate, CATEGORIES } from '../api.js';
-import { Spinner, EmptyState, BarList, BucketChart, LevelBadge, StatusBadge } from '../components.jsx';
+import { Spinner, EmptyState, BarList, BucketChart, LevelBadge, StatusBadge, DonutChart } from '../components.jsx';
+
+const CATEGORY_TONES = {
+  payment_delay: 'accent',
+  work_scope: 'charcoal',
+  material_quality: 'soft',
+  safety: 'red',
+  site_access: 'amber',
+  documentation: 'grey',
+  other: 'green',
+};
 
 export default function Dashboard({ user, onOpen, onFilter }) {
   const [data, setData] = useState(null);
@@ -75,8 +85,13 @@ export default function Dashboard({ user, onOpen, onFilter }) {
       tone: o.rate > 0 ? 'red' : 'green',
     }));
   const categoryItems = Object.entries(data.open_by_category)
-    .map(([c, v]) => ({ label: CATEGORIES[c] || c, value: v, tone: 'gold' }))
+    .map(([c, v]) => ({ label: CATEGORIES[c] || c, value: v, tone: CATEGORY_TONES[c] || 'accent' }))
     .sort((a, b) => b.value - a.value);
+  const levelPending = (lvl) => data.open_by_level[lvl] || 0;
+
+  // KPI cards that filter the list are real links — keyboard-focusable,
+  // and the click also drives the in-app navigation (no page reload).
+  const kpiLink = (preset) => (e) => { e.preventDefault(); onFilter(preset); };
 
   return (
     <>
@@ -127,19 +142,57 @@ export default function Dashboard({ user, onOpen, onFilter }) {
         )}
       </div>
 
-      <div className="grid" style={{ marginBottom: 16 }}>
-        <div className="stat"><div className="num">{t.total}</div><div className="lbl">Total grievances</div></div>
-        <div className="stat"><div className="num">{t.open}</div><div className="lbl">Open now</div><div className="hint">{t.awaiting_contractor}{' '}awaiting contractor reply</div></div>
-        <div className={`stat ${t.breached ? 'alert' : 'ok'}`}><div className="num">{t.breached}</div><div className="lbl">Breached SLA</div><div className="hint">{t.breached ? 'Needs immediate attention' : 'No breaches — on track'}</div></div>
-        <div className="stat ok"><div className="num">{t.resolved + t.closed}</div><div className="lbl">Resolved / closed</div></div>
-        <div className="stat">
-          <div className="num">{data.avg_resolution_time_working_days ?? '—'}</div>
-          <div className="lbl">Avg resolution time</div>
-          <div className="hint">working days (pause-adjusted)</div>
+      {/* Redesign, 3 Dec 2026: the seven KPIs the brief asks for. The Total
+          card is charcoal (Reference 1's dark hero card); the rest are
+          white/dark-surface cards. Cards that filter the list are links
+          into /grievances with the matching preset. */}
+      <div className="kpi-grid" role="region" aria-label="Key figures">
+        <div className="stat dark">
+          <div className="num">{t.total}</div>
+          <div className="lbl">Total grievances</div>
+          <div className="hint">All cases in the system</div>
         </div>
+        <a href="/grievances" onClick={kpiLink({})} style={{ textDecoration: 'none' }} aria-label={`Open grievances: ${t.open}`}>
+          <div className="stat">
+            <div className="num">{t.open}</div>
+            <div className="lbl">Open grievances</div>
+            <div className="hint">{t.awaiting_contractor}{' '}awaiting contractor reply</div>
+          </div>
+        </a>
+        <div className="stat ok">
+          <div className="num">{t.resolved}</div>
+          <div className="lbl">Resolved grievances</div>
+          <div className="hint">{t.closed} closed</div>
+        </div>
+        <a href="/grievances?breached=true" onClick={kpiLink({ breached: true })} style={{ textDecoration: 'none' }} aria-label={`SLA breached: ${t.breached}`}>
+          <div className={`stat ${t.breached ? 'alert' : 'ok'}`}>
+            <div className="num">{t.breached}</div>
+            <div className="lbl">SLA breached</div>
+            <div className="hint">{t.breached ? 'Needs immediate attention' : 'No breaches — on track'}</div>
+          </div>
+        </a>
+        {[1, 2, 3].map((lvl) => (
+          <a key={lvl} href={`/grievances?level=${lvl}`} onClick={kpiLink({ level: lvl })} style={{ textDecoration: 'none' }} aria-label={`Pending at Level ${lvl}: ${levelPending(lvl)}`}>
+            <div className="stat">
+              <div className="num">{levelPending(lvl)}</div>
+              <div className="lbl">Pending at Level {lvl}</div>
+              <div className="hint">{lvl === 1 ? 'Level 1 Officer' : lvl === 2 ? 'Project Director' : 'Chief Engineer'}</div>
+            </div>
+          </a>
+        ))}
       </div>
 
       <div className="grid-2">
+        <div className="card">
+          <h2>Grievances by category</h2>
+          <p className="sub">Share of open cases by category.</p>
+          {categoryItems.length === 0 ? (
+            <EmptyState icon="📂" title="No open grievances" text="Nothing to chart yet." />
+          ) : (
+            <DonutChart centreLabel="open" items={categoryItems} />
+          )}
+        </div>
+
         <div className="card">
           <h2>Ageing of open grievances</h2>
           <p className="sub">Working days since the SLA clock started. Click a bucket to list those cases.</p>
@@ -152,30 +205,9 @@ export default function Dashboard({ user, onOpen, onFilter }) {
             ))}
           </div>
         </div>
-
-        <div className="card">
-          <h2>Open by level</h2>
-          <p className="sub">Escalation is automatic when a deadline passes.</p>
-          <BarList items={[
-            { label: 'Level 1 — Project officer', value: data.open_by_level[1] || 0 },
-            { label: 'Level 2 — Senior officer', value: data.open_by_level[2] || 0 },
-            { label: 'Level 3 — Head / Director', value: data.open_by_level[3] || 0, tone: 'red' },
-          ]} />
-          <div className="btn-row">
-            <button className="btn ghost small" onClick={() => onFilter({ level: 1 })}>View Level 1</button>
-            <button className="btn ghost small" onClick={() => onFilter({ level: 2 })}>View Level 2</button>
-            <button className="btn ghost small" onClick={() => onFilter({ level: 3 })}>View Level 3</button>
-          </div>
-        </div>
       </div>
 
       <div className="grid-2">
-        <div className="card">
-          <h2>Open by category</h2>
-          <p className="sub">Where the friction is right now.</p>
-          <BarList items={categoryItems} />
-        </div>
-
         <div className="card">
           <h2>Breach rate per officer</h2>
           <p className="sub">{data.breach_rate_definition || 'Breached ÷ handled, in percent. Green means a clean record — officers at 0% show a short green segment, not an empty track.'}</p>
@@ -187,6 +219,16 @@ export default function Dashboard({ user, onOpen, onFilter }) {
             <span><i className="swatch red" aria-hidden="true" />Red — breached % (officers with at least one breach)</span>
             <span><i className="swatch green" aria-hidden="true" />Green — 0%, clean record, no breaches</span>
           </div>
+        </div>
+
+        <div className="card">
+          <h2>Average resolution time</h2>
+          <p className="sub">Mean working days from SLA start to resolution (pause-adjusted, on the SLA calendar).</p>
+          <div style={{ fontSize: 34, fontWeight: 800, letterSpacing: '-.5px' }}>
+            {data.avg_resolution_time_working_days ?? '—'}
+            {data.avg_resolution_time_working_days != null && <span style={{ fontSize: 16, fontWeight: 600, color: 'var(--muted)' }}> working days</span>}
+          </div>
+          <p className="muted">Sundays, 2nd &amp; 4th Saturdays and holidays are skipped, and time spent awaiting a contractor reply does not count.</p>
         </div>
       </div>
 

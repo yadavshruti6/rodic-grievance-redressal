@@ -26,7 +26,7 @@ const FALLBACK_DEMO_ACCOUNTS = [
 ];
 const FALLBACK_DEMO_PASSWORD = 'rodic123';
 
-export default function Login({ onLogin }) {
+export default function Login({ onLogin, theme, onToggleTheme }) {
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [demo, setDemo] = useState(null);
@@ -76,8 +76,15 @@ export default function Login({ onLogin }) {
 
   return (
     <div className="login">
+      {onToggleTheme && (
+        <div className="login-theme">
+          <button className="icon-btn" onClick={onToggleTheme} aria-label={theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'} title={theme === 'dark' ? 'Light mode' : 'Dark mode'}>
+            {theme === 'dark' ? '☀' : '☾'}
+          </button>
+        </div>
+      )}
       <div className="card">
-        <h1>RODIC <span style={{ color: '#b7791f' }}>Consultants</span></h1>
+        <h1>RODIC <span className="brand-accent">Consultants</span></h1>
         <p className="muted" style={{ marginTop: 2 }}>Contractor Grievance Redressal Portal</p>
         <p className="muted">
           Sign in to raise a grievance, track its SLA, or resolve it as an officer.

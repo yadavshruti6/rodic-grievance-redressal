@@ -1,13 +1,10 @@
 /**
- * URL-driven routing (fix pass 4, 1 Dec 2026).
+ * URL-driven routing (fix pass 4, 1 Dec 2026; sidebar routes added
+ * in the Charcoal + Orange redesign, 3 Dec 2026).
  *
- * The app used to keep its view in internal React state only: in-app
- * navigation never updated the address bar, and opening a deep link such
- * as /grievances/GRV-2026-0007 (or refreshing on a detail page) served
- * index.html via the Vercel rewrite but always rendered the Dashboard.
- * Every view now has a path, the address bar is updated on navigation,
- * and the initial view is read back from the URL (including through the
- * browser's back/forward buttons via popstate).
+ * Every view has a path, the address bar is updated on navigation,
+ * and the initial view is read back from the URL (including through
+ * the browser's back/forward buttons via popstate).
  *
  * Pure functions only — no React, no DOM — so they are unit-testable
  * under plain Node (see router.test.js).
@@ -15,11 +12,18 @@
  * Route map:
  *   /                          → dashboard
  *   /dashboard                 → dashboard
- *   /grievances                → grievance list (optional ?level=&age=&status=&category= preset)
+ *   /grievances                → grievance list (optional ?level=&age=&status=&category=&breached=&q= preset)
  *   /grievances/new            → raise a grievance (contractors only)
  *   /grievances/:segment       → detail view; :segment is a numeric id
  *                                (7) or a grievance number (GRV-2026-0007)
- *   /admin                     → admin (admins only)
+ *   /escalations               → escalated / breached cases (officers + admin)
+ *   /reports                   → reports & analytics (officers + admin)
+ *   /packages                  → packages & routing (admins only)
+ *   /holidays                  → holiday management (admins only)
+ *   /users                     → user management (admins only)
+ *   /audit                     → audit logs (admins only)
+ *   /clock                     → test clock (admins only)
+ *   /admin                     → admin, all tabs (admins only)
  *   /notifications             → notifications
  *   anything else              → dashboard (never a blank page)
  */
@@ -43,6 +47,13 @@ export function parseRoute(pathname, search = '') {
   if (path === '/' || path === '/dashboard') return { name: 'dashboard' };
   if (path === '/admin') return { name: 'admin' };
   if (path === '/notifications') return { name: 'notifications' };
+  if (path === '/escalations') return { name: 'escalations' };
+  if (path === '/reports') return { name: 'reports' };
+  if (path === '/packages') return { name: 'packages' };
+  if (path === '/holidays') return { name: 'holidays' };
+  if (path === '/users') return { name: 'users' };
+  if (path === '/audit') return { name: 'audit' };
+  if (path === '/clock') return { name: 'clock' };
   if (path === '/grievances/new') return { name: 'new' };
   if (path === '/grievances') {
     // Dashboard "view" shortcuts (level / ageing bucket) travel as
@@ -52,6 +63,8 @@ export function parseRoute(pathname, search = '') {
     if (params.get('age')) preset.ageBucket = params.get('age');
     if (params.get('status')) preset.status = params.get('status');
     if (params.get('category')) preset.category = params.get('category');
+    if (params.get('breached') === 'true') preset.breached = true;
+    if (params.get('q')) preset.q = params.get('q');
     return Object.keys(preset).length > 0
       ? { name: 'grievances', preset }
       : { name: 'grievances' };
@@ -72,6 +85,8 @@ export function viewToPath(view) {
       if (view.preset?.ageBucket) params.set('age', view.preset.ageBucket);
       if (view.preset?.status) params.set('status', view.preset.status);
       if (view.preset?.category) params.set('category', view.preset.category);
+      if (view.preset?.breached) params.set('breached', 'true');
+      if (view.preset?.q) params.set('q', view.preset.q);
       const qs = params.toString();
       return qs ? `/grievances?${qs}` : '/grievances';
     }
@@ -81,6 +96,20 @@ export function viewToPath(view) {
       return `/grievances/${encodeURIComponent(view.number || view.id)}`;
     case 'new':
       return '/grievances/new';
+    case 'escalations':
+      return '/escalations';
+    case 'reports':
+      return '/reports';
+    case 'packages':
+      return '/packages';
+    case 'holidays':
+      return '/holidays';
+    case 'users':
+      return '/users';
+    case 'audit':
+      return '/audit';
+    case 'clock':
+      return '/clock';
     case 'admin':
       return '/admin';
     case 'notifications':
@@ -92,12 +121,18 @@ export function viewToPath(view) {
 
 /**
  * Role-gated views fall back to the dashboard instead of rendering
- * nothing: only admins see /admin, only contractors raise grievances.
+ * nothing: only admins see the admin pages, only contractors raise
+ * grievances, and escalations/reports are officer + admin views
+ * (contractors see their own cases on the grievance list instead).
  * `user` is the signed-in user object (or null before sign-in).
  */
 export function routeView(view, user) {
   if (!view || typeof view.name !== 'string') return { name: 'dashboard' };
-  if (view.name === 'admin' && user?.role !== 'admin') return { name: 'dashboard' };
+  const adminOnly = ['admin', 'packages', 'holidays', 'users', 'audit', 'clock'];
+  if (adminOnly.includes(view.name) && user?.role !== 'admin') return { name: 'dashboard' };
+  if ((view.name === 'escalations' || view.name === 'reports') && user?.role === 'contractor') {
+    return { name: 'dashboard' };
+  }
   if (view.name === 'new' && user?.role !== 'contractor') return { name: 'dashboard' };
   return view;
 }

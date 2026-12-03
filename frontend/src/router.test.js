@@ -122,7 +122,66 @@ describe('viewToPath — navigation writes the matching URL', () => {
   });
 });
 
-describe('routeView — role-gated views fall back to the dashboard', () => {
+describe('parseRoute — sidebar routes (redesign, 3 Dec 2026)', () => {
+  it('opens the new sidebar views', () => {
+    assert.deepEqual(parseRoute('/escalations'), { name: 'escalations' });
+    assert.deepEqual(parseRoute('/reports'), { name: 'reports' });
+    assert.deepEqual(parseRoute('/packages'), { name: 'packages' });
+    assert.deepEqual(parseRoute('/holidays'), { name: 'holidays' });
+    assert.deepEqual(parseRoute('/users'), { name: 'users' });
+    assert.deepEqual(parseRoute('/audit'), { name: 'audit' });
+    assert.deepEqual(parseRoute('/clock'), { name: 'clock' });
+  });
+
+  it('reads breached and search presets out of the list query string', () => {
+    assert.deepEqual(parseRoute('/grievances', '?breached=true'), {
+      name: 'grievances', preset: { breached: true },
+    });
+    assert.deepEqual(parseRoute('/grievances', '?q=GRV-2026-0007'), {
+      name: 'grievances', preset: { q: 'GRV-2026-0007' },
+    });
+    assert.equal(parseRoute('/grievances', '?breached=false').preset, undefined);
+  });
+});
+
+describe('viewToPath — sidebar routes round-trip', () => {
+  it('maps every sidebar view to its path and back', () => {
+    const views = [
+      { name: 'escalations' },
+      { name: 'reports' },
+      { name: 'packages' },
+      { name: 'holidays' },
+      { name: 'users' },
+      { name: 'audit' },
+      { name: 'clock' },
+      { name: 'grievances', preset: { breached: true } },
+      { name: 'grievances', preset: { q: 'payment' } },
+    ];
+    for (const view of views) {
+      const path = viewToPath(view);
+      const [pathname, search] = path.split('?');
+      assert.deepEqual(parseRoute(pathname, search ? `?${search}` : ''), view);
+    }
+  });
+});
+
+describe('routeView — sidebar role gates', () => {
+  it('keeps admin pages from non-admins and escalations/reports from contractors', () => {
+    const admin = { role: 'admin' };
+    const contractor = { role: 'contractor' };
+    const officer = { role: 'officer_l1' };
+    for (const name of ['packages', 'holidays', 'users', 'audit', 'clock']) {
+      assert.deepEqual(routeView({ name }, admin), { name });
+      assert.deepEqual(routeView({ name }, officer), { name: 'dashboard' });
+      assert.deepEqual(routeView({ name }, contractor), { name: 'dashboard' });
+    }
+    assert.deepEqual(routeView({ name: 'escalations' }, officer), { name: 'escalations' });
+    assert.deepEqual(routeView({ name: 'escalations' }, admin), { name: 'escalations' });
+    assert.deepEqual(routeView({ name: 'escalations' }, contractor), { name: 'dashboard' });
+    assert.deepEqual(routeView({ name: 'reports' }, officer), { name: 'reports' });
+    assert.deepEqual(routeView({ name: 'reports' }, contractor), { name: 'dashboard' });
+  });
+
   it('keeps /admin from non-admins and /grievances/new from non-contractors', () => {
     const admin = { role: 'admin' };
     const contractor = { role: 'contractor' };

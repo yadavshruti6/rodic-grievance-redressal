@@ -35,8 +35,18 @@ function parsePastedDate(text) {
   return '';
 }
 
-export default function Admin() {
-  const [tab, setTab] = useState('routing');
+/**
+ * Admin — routing, packages, holidays, test clock, outbox, users, audit.
+ *
+ * Redesign, 3 Dec 2026: the sidebar links each admin area directly, so
+ * this page accepts `initialTab` + `visibleTabs` (a single-tab view
+ * hides the tab bar entirely). `title`/`subtitle` come from the route.
+ * The full Admin view (no props) still shows every tab, as before.
+ * Packages moved out of the Users tab into their own tab — the sidebar
+ * has a "Packages & Routing" item, so packages need a real destination.
+ */
+export default function Admin({ initialTab = 'routing', title, subtitle, visibleTabs }) {
+  const [tab, setTab] = useState(initialTab);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
@@ -120,6 +130,11 @@ export default function Admin() {
   }, [applyClockResponse]);
 
   useEffect(() => { load(); }, [load]);
+
+  // Redesign, 3 Dec 2026: a sidebar route that lands on a different
+  // admin tab re-syncs the tab (the component may be reused across
+  // routes, so the prop alone is not enough).
+  useEffect(() => { setTab(initialTab); }, [initialTab]);
 
   // Fix pass 9: the Admin audit tab used to load once on mount and never
   // again — a user/package/rule added in this session only appeared after
@@ -314,12 +329,25 @@ export default function Admin() {
 
   if (loading) return <Spinner label="Loading admin…" />;
 
+  const allTabs = [
+    ['routing', 'Routing rules'],
+    ['packages', 'Packages'],
+    ['holidays', 'Holidays'],
+    ['clock', 'Test clock'],
+    ['outbox', 'Outbox'],
+    ['users', 'Users'],
+    ['audit', 'Admin audit'],
+  ];
+  // Redesign, 3 Dec 2026: a single-tab sidebar view hides the tab bar.
+  const shownTabs = visibleTabs ? allTabs.filter(([key]) => visibleTabs.includes(key)) : allTabs;
+  const showTabBar = shownTabs.length > 1;
+
   return (
     <>
       <div className="page-head">
         <div>
-          <h1>Admin</h1>
-          <p>Routing rules, holidays, the test clock, the notification outbox and the escalation sweep. Changes here affect new grievances only, unless noted.</p>
+          <h1>{title || 'Admin'}</h1>
+          <p>{subtitle || 'Routing rules, holidays, the test clock, the notification outbox and the escalation sweep. Changes here affect new grievances only, unless noted.'}</p>
         </div>
         <button className="btn ghost" onClick={runSweep} disabled={busy}>▶ Run escalation sweep now</button>
       </div>
@@ -350,18 +378,13 @@ export default function Admin() {
         </div>
       )}
 
-      <div className="tabs" role="tablist">
-        {[
-          ['routing', 'Routing rules'],
-          ['holidays', 'Holidays'],
-          ['clock', 'Test clock'],
-          ['outbox', 'Outbox'],
-          ['users', 'Users & packages'],
-          ['audit', 'Admin audit'],
-        ].map(([key, label]) => (
-          <button key={key} role="tab" className={tab === key ? 'active' : ''} onClick={() => setTab(key)}>{label}</button>
-        ))}
-      </div>
+      {showTabBar && (
+        <div className="tabs" role="tablist">
+          {shownTabs.map(([key, label]) => (
+            <button key={key} role="tab" className={tab === key ? 'active' : ''} onClick={() => setTab(key)}>{label}</button>
+          ))}
+        </div>
+      )}
 
       {tab === 'routing' && (
         <div className="card">
@@ -636,7 +659,16 @@ export default function Admin() {
             </div>
             <p className="muted" style={{ marginTop: 8 }}>New users get the demo password <code>rodic123</code>.</p>
           </form>
-          <h3 style={{ marginTop: 22 }}>Packages</h3>
+        </div>
+      )}
+
+      {/* Redesign, 3 Dec 2026: packages have their own tab now (the
+          sidebar links "Packages & Routing" here) instead of living at
+          the bottom of the Users tab. Same handlers, same table. */}
+      {tab === 'packages' && (
+        <div className="card">
+          <h2>Packages</h2>
+          <p className="sub">Work packages that grievances are raised against. Routing rules and grievances name a package by its code.</p>
           <div className="table-wrap">
             <table>
               <thead><tr><th>Code</th><th>Name</th><th>Action</th></tr></thead>

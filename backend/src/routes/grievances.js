@@ -213,6 +213,16 @@ function serialize(g, viewer, now, holidays, notes = [], atts = []) {
     sla_start_date: g.sla_start_date ? toKey(g.sla_start_date) : null,
     pause_start_date: g.pause_start_date ? toKey(g.pause_start_date) : null,
     age_working_days: age,
+    // Redesign, 3 Dec 2026: display-only working days left to the
+    // resolve deadline (same working-day calendar as the deadline
+    // itself — holidays + weekends skipped). Not a rule change: the
+    // deadline still comes from the SLA service. 0 = due today;
+    // negative = overdue (breached is the authoritative overdue flag).
+    // Null for Resolved/Closed, which have no live deadline.
+    sla_working_days_remaining:
+      g.status === 'Resolved' || g.status === 'Closed' || !g.resolve_deadline
+        ? null
+        : workingDaysBetween(istDateKey(now), toKey(g.resolve_deadline), holidays),
     allowed_transitions: allowedTargets(g.status, viewer.role),
     notes: visibleNotes(notes, viewer).map((n) => ({
       id: n.id, author_id: n.author_id, author_name: n.author_name,

@@ -89,6 +89,10 @@ describe('grievance API', () => {
     assert.equal(new Date(g.ack_deadline).toISOString(), '2026-12-08T12:30:00.000Z');
     // Resolve = Fri + 7 working days -> Tue 15 Dec 18:00 IST.
     assert.equal(new Date(g.resolve_deadline).toISOString(), '2026-12-15T12:30:00.000Z');
+    // Redesign, 3 Dec 2026: working days left to the deadline, counted
+    // on the same calendar — Sat 5, Tue 8, Wed 9, Thu 10, Fri 11, Sat 12,
+    // Tue 15 (Mon 7 is a holiday, Sun 6/13 are Sundays) = 7.
+    assert.equal(g.sla_working_days_remaining, 7);
     assert.equal(g.original_resolve_deadline, g.resolve_deadline);
     assert.equal(g.current_officer_id, ids.l1);
     assert.equal(g.duplicate_warning, null);
@@ -388,6 +392,9 @@ describe('grievance API', () => {
     // First dispute (core rules): normal reopen, level unchanged.
     let r = await api(`/api/grievances/${grievanceId}/status`, json('POST', officer, { to: 'Resolved', reply: 'Paid in full.' }));
     await expectStatus(r, 200, 'resolve');
+    // Redesign, 3 Dec 2026: a resolved grievance has no live deadline.
+    let resolved = await r.json();
+    assert.equal(resolved.sla_working_days_remaining, null);
     r = await api(`/api/grievances/${grievanceId}/status`, json('POST', contractorToken, { to: 'Under review' }));
     await expectStatus(r, 200, 'first dispute (core)');
     let g = await r.json();

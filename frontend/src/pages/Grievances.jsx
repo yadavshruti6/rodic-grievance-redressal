@@ -1,6 +1,6 @@
 import { useEffect, useState, useCallback, useRef } from 'react';
 import { cachedApi, fmtDay, getToken, apiUrl, buildGrievanceQuery, CATEGORIES, STATUSES } from '../api.js';
-import { Spinner, EmptyState, StatusBadge, LevelBadge, CategoryLabel } from '../components.jsx';
+import { Spinner, EmptyState, StatusBadge, LevelBadge, CategoryLabel, SlaCountdown } from '../components.jsx';
 
 // Fix pass 7: the list is paginated (20 rows per page). The demo dataset
 // fits on one page today, but the list used to cap silently at 200 rows
@@ -25,7 +25,15 @@ export default function Grievances({ user, preset, onOpen, onNew }) {
   const [ageBucket, setAgeBucket] = useState(preset?.ageBucket || '');
   const [packages, setPackages] = useState([]);
   const [packageId, setPackageId] = useState('');
-  // Fix pass 7: breach filter + pagination state.
+  // Redesign, 3 Dec 2026: sorting (client-side over the loaded page).
+  const [sort, setSort] = useState('newest');
+  const SORTS = {
+    newest: { label: 'Newest first', fn: (a, b) => new Date(b.submitted_at || 0) - new Date(a.submitted_at || 0) },
+    oldest: { label: 'Oldest first', fn: (a, b) => new Date(a.submitted_at || 0) - new Date(b.submitted_at || 0) },
+    deadline: { label: 'Deadline soonest', fn: (a, b) => new Date(a.resolve_deadline || '9999') - new Date(b.resolve_deadline || '9999') },
+    age: { label: 'Age (highest first)', fn: (a, b) => (b.age_working_days ?? -1) - (a.age_working_days ?? -1) },
+    number: { label: 'Grievance number', fn: (a, b) => String(a.number).localeCompare(String(b.number)) },
+  };
   const [breachedOnly, setBreachedOnly] = useState(false);
   const [page, setPage] = useState(1);
   const [total, setTotal] = useState(0);
@@ -81,19 +89,23 @@ export default function Grievances({ user, preset, onOpen, onNew }) {
     return () => clearTimeout(t);
   }, [load, q]);
 
-  // Apply a dashboard preset (level / bucket) when navigating in.
+  // Apply a dashboard preset (level / bucket / breach / search) when navigating in.
   useEffect(() => {
     if (preset?.level) setLevel(String(preset.level));
     if (preset?.ageBucket) setAgeBucket(preset.ageBucket);
+    if (preset?.breached) setBreachedOnly(true);
+    if (preset?.q) setQ(preset.q);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  const visible = rows.filter((g) => {
-    if (!ageBucket) return true;
-    const [lo, hi] = AGE_BUCKETS[ageBucket];
-    const age = g.age_working_days;
-    return age != null && age >= lo && age <= hi;
-  });
+  const visible = rows
+    .filter((g) => {
+      if (!ageBucket) return true;
+      const [lo, hi] = AGE_BUCKETS[ageBucket];
+      const age = g.age_working_days;
+      return age != null && age >= lo && age <= hi;
+    })
+    .sort(SORTS[sort]?.fn || SORTS.newest.fn);
 
   const clearFilters = () => {
     setQ(''); setStatus(''); setCategory(''); setLevel(''); setAgeBucket(''); setPackageId('');
@@ -197,6 +209,12 @@ export default function Grievances({ user, preset, onOpen, onNew }) {
               </select>
             </div>
           )}
+          <div className="field">
+            <label htmlFor="f-sort">Sort by</label>
+            <select id="f-sort" value={sort} onChange={(e) => setSort(e.target.value)}>
+              {Object.entries(SORTS).map(([k, s]) => <option key={k} value={k}>{s.label}</option>)}
+            </select>
+          </div>
           {anyFilter && <button className="btn ghost" onClick={clearFilters}>Clear filters</button>}
         </div>
       </div>
@@ -215,14 +233,15 @@ export default function Grievances({ user, preset, onOpen, onNew }) {
             <table>
               <thead>
                 <tr>
-                  <th>Number</th><th>Subject</th><th>Category</th><th>Package</th>
-                  <th>Level</th><th>Status</th><th className="num">Age</th><th className="num">Resolve by</th><th>Action</th>
+                  <th>Grievance ID</th><th>Contractor</th><th>Subject</th><th>Category</th><th>Package</th>
+                  <th>Level</th><th>Status</th><th className="num">Age</th><th className="num">Original deadline</th><th className="num">Current deadline</th><th>SLA countdown</th><th>Actions</th>
                 </tr>
               </thead>
               <tbody>
                 {visible.map((g) => (
                   <tr key={g.id} className="clickable" onClick={() => onOpen(g.id, g.number)}>
-                    <td><strong>{g.number}</strong><br /><span className="muted">{g.company_name}</span></td>
+                    <td><strong>{g.number}</strong></td>
+                    <td>{g.company_name}</td>
                     <td>{g.subject}</td>
                     <td><CategoryLabel category={g.category} /></td>
                     <td>{g.package_code}</td>
@@ -235,7 +254,9 @@ export default function Grievances({ user, preset, onOpen, onNew }) {
                       {g.breached && <span className="badge b-breached">Breached</span>}
                     </span></td>
                     <td className="num">{g.age_working_days != null ? `${g.age_working_days} wd` : '—'}</td>
+                    <td className="num">{fmtDay(g.original_resolve_deadline)}</td>
                     <td className="num">{fmtDay(g.resolve_deadline)}</td>
+                    <td><SlaCountdown g={g} /></td>
                     <td><button className="btn ghost small" onClick={(e) => { e.stopPropagation(); onOpen(g.id, g.number); }}>Open →</button></td>
                   </tr>
                 ))}

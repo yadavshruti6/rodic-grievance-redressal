@@ -1,7 +1,7 @@
 import { useEffect, useState, useCallback, useRef } from 'react';
 import { api, cachedApi, invalidateCache, getToken, apiUrl, fmtDate, fmtDay, fmtValue } from '../api.js';
 import { isNumericId } from '../router.js';
-import { Spinner, EmptyState, StatusBadge, LevelBadge, CategoryLabel } from '../components.jsx';
+import { Spinner, EmptyState, StatusBadge, LevelBadge, CategoryLabel, SlaCountdown } from '../components.jsx';
 
 const ACTION_LABELS = {
   Acknowledged: 'Acknowledge',
@@ -285,6 +285,24 @@ export default function GrievanceDetail({ user, id, onBack, onOpen, onNotFound }
   const flowIdx = FLOW.indexOf(g.status === 'Reopened' ? 'Under review' : g.status);
   const isResolved = g.status === 'Resolved';
 
+  // Redesign, 3 Dec 2026: escalation timeline L1 → L2 → L3, read from
+  // the audit trail. Escalation rows carry action 'escalate' with
+  // field 'level' (old → new); a level with no escalation row was
+  // reached at submission (L1) or has not been reached yet.
+  const escalations = audit.filter((a) => a.action === 'escalate' && a.field === 'level');
+  const escStep = (lvl) => {
+    const row = escalations.find((a) => Number(a.new_value) === lvl);
+    if (row) return { state: 'done', when: row.created_at, by: row.actor_name };
+    if (g.level === lvl) return { state: 'current', when: null, by: g.current_officer_name };
+    if (g.level > lvl) return { state: 'done', when: null, by: null };
+    return { state: 'todo', when: null, by: null };
+  };
+  const escLevels = [
+    { lvl: 1, name: 'Level 1 — Project Officer' },
+    { lvl: 2, name: 'Level 2 — Project Director' },
+    { lvl: 3, name: 'Level 3 — Chief Engineer' },
+  ];
+
   return (
     <>
       <button className="btn ghost small" onClick={onBack}>← All grievances</button>
@@ -309,16 +327,64 @@ export default function GrievanceDetail({ user, id, onBack, onOpen, onNotFound }
 
       {/* status flow stepper */}
       <div className="card" style={{ padding: '14px 20px' }}>
-        <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+        <div className="stepper">
           {FLOW.map((step, i) => (
-            <span key={step} style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-              <span className={`chip ${i <= flowIdx ? '' : ''}`} style={i === flowIdx ? { background: '#0f2a44', color: '#fff', borderColor: '#0f2a44' } : i < flowIdx ? { background: '#e3f3e9', borderColor: '#a7d8b8', color: '#157347' } : {}}>
+            <span key={step} className="step">
+              <span className={`chip ${i < flowIdx ? 'step-done' : i === flowIdx ? 'step-current' : 'step-todo'}`}>
                 {i < flowIdx ? '✓ ' : ''}{step}
               </span>
-              {i < FLOW.length - 1 && <span aria-hidden="true" style={{ color: '#9aa8b5' }}>→</span>}
+              {i < FLOW.length - 1 && <span className="arr" aria-hidden="true">→</span>}
             </span>
           ))}
           {g.status === 'Awaiting contractor' && <span className="badge b-awaiting-contractor">Clock paused</span>}
+        </div>
+      </div>
+
+      {/* Redesign, 3 Dec 2026: SLA hero — the countdown is the first thing
+          on the page, with the original and current deadlines side by
+          side so a moved deadline is never confused with the original. */}
+      <div className={`card sla-hero ${g.breached ? 'bad' : (g.sla_working_days_remaining != null && g.sla_working_days_remaining <= 3) ? 'warn' : ''}`}>
+        <div>
+          <div className="lbl">SLA countdown — working days left</div>
+          <div className={`big ${g.breached ? 'bad' : (g.sla_working_days_remaining != null && g.sla_working_days_remaining <= 3) ? 'warn' : 'ok'}`}>
+            <SlaCountdown g={g} />
+          </div>
+          <div className="muted">
+            {g.breached
+              ? 'Past the resolve deadline — escalated automatically.'
+              : g.status === 'Resolved' || g.status === 'Closed'
+                ? 'Resolved — no live deadline.'
+                : 'Working days, on the SLA calendar (weekends and holidays skipped).'}
+          </div>
+        </div>
+        <div className="deadlines">
+          <div className="d"><span>Original deadline</span><b>{fmtDay(g.original_resolve_deadline)}</b></div>
+          <div className="d"><span>Current deadline</span><b>{fmtDay(g.resolve_deadline)}</b></div>
+          <div className="d"><span>Acknowledge by</span><b>{fmtDay(g.ack_deadline)}</b></div>
+        </div>
+      </div>
+
+      {/* Redesign, 3 Dec 2026: escalation timeline L1 → L2 → L3. */}
+      <div className="card">
+        <h2>Escalation timeline</h2>
+        <p className="sub">Automatic escalation when a deadline passes — each level gets a fresh 5-working-day resolve window.</p>
+        <div className="esc-steps">
+          {escLevels.map(({ lvl, name }) => {
+            const s = escStep(lvl);
+            return (
+              <div key={lvl} className={`esc-step ${s.state === 'done' ? 'done' : s.state === 'current' ? 'current' : ''} ${s.state === 'current' && g.breached ? 'breached' : ''}`}>
+                <span className="dot" aria-hidden="true">{s.state === 'done' ? '✓' : `L${lvl}`}</span>
+                <b>{name}</b>
+                <span>
+                  {s.state === 'done'
+                    ? `Escalated${s.when ? ` · ${fmtDate(s.when)}` : ''}${s.by ? ` · ${s.by}` : ''}`
+                    : s.state === 'current'
+                      ? `Current level${s.by ? ` · ${s.by}` : ''}`
+                      : 'Not reached yet'}
+                </span>
+              </div>
+            );
+          })}
         </div>
       </div>
 

@@ -86,6 +86,99 @@ export function BucketChart({ buckets }) {
   );
 }
 
+/** SLA countdown cell: working days left to the resolve deadline.
+ * Uses the server-computed `sla_working_days_remaining` (working days,
+ * holidays + weekends skipped — same calendar as the deadline itself).
+ * Before that field exists on the backend it falls back to a calendar-day
+ * countdown from the deadline, labelled as such in the title. */
+export function SlaCountdown({ g }) {
+  if (!g) return '—';
+  if (g.status === 'Resolved' || g.status === 'Closed') return <span className="sla-cell">—</span>;
+  if (g.breached) {
+    return <span className="sla-cell bad"><span className="dot" aria-hidden="true" />Overdue</span>;
+  }
+  const wd = g.sla_working_days_remaining;
+  if (typeof wd === 'number') {
+    if (wd === 0) {
+      return <span className="sla-cell warn"><span className="dot" aria-hidden="true" />Due today</span>;
+    }
+    const cls = wd <= 3 ? 'warn' : 'ok';
+    return <span className={`sla-cell ${cls}`}><span className="dot" aria-hidden="true" />{wd} wd left</span>;
+  }
+  const days = g.resolve_deadline
+    ? Math.ceil((new Date(g.resolve_deadline).getTime() - Date.now()) / 86400000)
+    : null;
+  if (days == null) return <span className="sla-cell">—</span>;
+  if (days <= 0) {
+    return <span className="sla-cell warn"><span className="dot" aria-hidden="true" />Due today</span>;
+  }
+  return (
+    <span className="sla-cell ok" title="Calendar days to the resolve deadline">
+      <span className="dot" aria-hidden="true" />{days}d left
+    </span>
+  );
+}
+
+const DONUT_TONES = {
+  accent: 'var(--accent)',
+  charcoal: 'var(--text)',
+  soft: 'var(--accent-light)',
+  grey: 'var(--muted)',
+  amber: 'var(--amber)',
+  green: 'var(--green)',
+  red: 'var(--red)',
+};
+
+/** Donut chart (pure SVG, no dependency): [{label, value, tone}].
+ * Centre shows the total; the legend lists every slice with its
+ * count and share. Zero-value slices are omitted from the ring but
+ * still listed in the legend. */
+export function DonutChart({ items, centreLabel }) {
+  const total = items.reduce((s, i) => s + (i.value || 0), 0);
+  const R = 70;
+  const C = 2 * Math.PI * R;
+  let acc = 0;
+  const segments = items
+    .filter((i) => (i.value || 0) > 0)
+    .map((i) => {
+      const frac = total ? i.value / total : 0;
+      const seg = { ...i, dash: frac * C, off: acc, pct: Math.round(frac * 100) };
+      acc += frac * C;
+      return seg;
+    });
+  return (
+    <div className="donut-wrap">
+      <svg viewBox="0 0 180 180" width="180" height="180" role="img" aria-label={`${centreLabel || 'Total'}: ${total}`}>
+        <circle cx="90" cy="90" r={R} fill="none" stroke="var(--surface-3)" strokeWidth="22" />
+        {segments.map((s) => (
+          <circle
+            key={s.label}
+            cx="90" cy="90" r={R} fill="none"
+            stroke={DONUT_TONES[s.tone] || 'var(--accent)'}
+            strokeWidth="22"
+            strokeDasharray={`${s.dash} ${C - s.dash}`}
+            strokeDashoffset={-s.off}
+            transform="rotate(-90 90 90)"
+          />
+        ))}
+        <text x="90" y="88" textAnchor="middle" style={{ fill: 'var(--text)', fontSize: 30, fontWeight: 800 }}>{total}</text>
+        <text x="90" y="108" textAnchor="middle" style={{ fill: 'var(--muted)', fontSize: 12 }}>{centreLabel || 'open'}</text>
+      </svg>
+      <ul className="donut-legend">
+        {items.map((i) => (
+          <li key={i.label}>
+            <span className="swatch" style={{ background: DONUT_TONES[i.tone] || 'var(--accent)' }} aria-hidden="true" />
+            <span>{i.label}</span>
+            <span className="pct">{total ? `${Math.round((100 * (i.value || 0)) / total)}%` : '—'}</span>
+            <span className="val">{i.value || 0}</span>
+          </li>
+        ))}
+        {items.length === 0 && <li className="muted">No data yet.</li>}
+      </ul>
+    </div>
+  );
+}
+
 export function CategoryLabel({ category }) {
   return CATEGORIES[category] || category;
 }

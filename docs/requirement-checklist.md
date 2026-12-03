@@ -266,3 +266,18 @@ Anything not yet proven is marked honestly below.
 - Root cause: `loadHolidays()` converted database DATE values with `toISOString()`, which shifts the date back one day in IST (+05:30). The 7 Dec holiday was loaded as 6 Dec, so 7 Dec counted as a working day and both deadlines were off by one day.
 - Fix: use the IST-aware `toKey()` for holiday dates (one function, `src/workingDays.js`).
 - Re-ran the full suite after the fix: **27/27 passing, 0 failing**.
+
+## Redesign — Charcoal + Orange, Light & Dark (3 Dec 2026)
+- Visual redesign only: no SLA rule, data model, business logic or factual
+  copy changed. Base requirements only; no variant active.
+- Light + Dark themes (separate token sets), toggle in the top bar + login,
+  persisted in localStorage, default Light.
+- All 11 sidebar items work with role gates; Escalations + Reports are new
+  pages on existing endpoints; Packages has its own Admin tab.
+- Dashboard: 7 KPI cards, category donut, ageing buckets, officer breach
+  rate, average resolution time, oldest-open table.
+- List: Contractor / Original Deadline / Current Deadline / SLA Countdown
+  columns + sorting + URL presets. Detail: SLA hero + L1→L2→L3 timeline.
+- Backend: one additive display field `sla_working_days_remaining`.
+- Suite now **86/86 backend + 38/38 frontend** (was 86/86 + 28/28).
+  Live verification owed after push + Vercel/Render redeploy.
