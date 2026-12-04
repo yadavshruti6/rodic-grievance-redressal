@@ -35,10 +35,20 @@ jobs:
         ports:
           - 5432:5432
         options: >-
-          --health-cmd pg_isready -U rodic -d rodic_test
+          --health-cmd pg_isready
           --health-interval 10s
           --health-timeout 5s
           --health-retries 5
+        # NOTE (4 Dec 2026): --health-cmd takes ONE argument. The previous
+        # form `--health-cmd pg_isready -U rodic -d rodic_test` broke the
+        # run: GitHub Actions splits `options` on spaces and passes each
+        # token to `docker create`, so `-U` was parsed as an unknown docker
+        # flag and `docker create` exited 125 — "Initialize containers"
+        # failed in 4 s and the backend tests never ran (CI run 47332109917,
+        # commit 2e6a93e). Plain `pg_isready` connects as the postgres user
+        # to the always-present `postgres` database, which is all a
+        # readiness probe needs. (GitHub's own documented example uses
+        # exactly this form.)
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
