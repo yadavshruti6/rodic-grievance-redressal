@@ -166,15 +166,28 @@ async function main() {
     const holidays = await loadHolidays(client);
 
     // ---- routing rules: every category x package
+    // NOTE (5 Dec 2026): effective_from is set explicitly to 1 Nov 2026,
+    // NOT the now() default. The seed represents the STANDING routing
+    // table, not a rule change made at seed time — and the create handler
+    // only honours rules with effective_from <= <test clock>. With the
+    // now() default, any fresh seed after Fri 4 Dec 17:00 IST made the
+    // panel scenario's first step fail: the panel sets the test clock
+    // back to that Friday, the seeded rules were not yet effective at
+    // that time, and every create failed with 400 "No routing rule".
+    // (The test helper seedMinimal already carried this fix since 4 Dec,
+    // when the same defect broke 28 api tests; the production seed never
+    // got it. tests/seed.test.js pins this behaviour on the real seed.)
+    // Rules the admin adds later still default to now(), so "routing
+    // changes apply only to new grievances" is unaffected.
     const categories = ['payment_delay', 'rfi_inspection_delay', 'drawing_approval_delay',
       'land_site_hindrance', 'utility_shifting', 'extension_of_time', 'other'];
     const l1ByPkg = { 'PKG-1': users['rajesh@rodic.demo'], 'PKG-2': users['meera@rodic.demo'], 'PKG-3': users['arjun@rodic.demo'] };
     for (const code of ['PKG-1', 'PKG-2', 'PKG-3']) {
       for (const cat of categories) {
         await client.query(
-          `INSERT INTO routing_rules (category, package_id, level1_officer_id, level2_officer_id, level3_officer_id, created_by)
-           VALUES ($1, $2, $3, $4, $5, $6)`,
-          [cat, pkgIds[code], l1ByPkg[code], users['vikram@rodic.demo'], users['devendra@rodic.demo'], users['admin@rodic.demo']]
+          `INSERT INTO routing_rules (category, package_id, level1_officer_id, level2_officer_id, level3_officer_id, effective_from, created_by)
+           VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+          [cat, pkgIds[code], l1ByPkg[code], users['vikram@rodic.demo'], users['devendra@rodic.demo'], '2026-11-01T00:00:00Z', users['admin@rodic.demo']]
         );
       }
     }
@@ -360,7 +373,12 @@ async function main() {
     const esc4Key = subtractWorkingDays(todayKey, 2, holidays);
     const esc4At = at(esc4Key, 18);
     d = initialDeadlines(at(sub4), holidays);
-    const res4 = computeDeadline(todayKey, 5, holidays);
+    // (5 Dec 2026 fix: the L2 deadline is 5 working days from the
+    // escalation moment esc4Key, not from today — the old code used
+    // todayKey, making the seeded deadline 2 working days more
+    // generous than the live sweep would set. G7 already did this
+    // correctly.)
+    const res4 = computeDeadline(esc4Key, 5, holidays);
     const g4 = await insertGrievance(base({
       number: 'GRV-2026-0004', company_id: companyIds['Shakti Constructions Pvt Ltd'],
       raised_by_id: users['rohan@shakti.demo'], package_id: pkgIds['PKG-1'],
@@ -385,7 +403,7 @@ async function main() {
           at(sub4)),
         notification([users['rohan@shakti.demo'], users['vikram@rodic.demo'], users['rajesh@rodic.demo']], 'escalated',
           'Grievance GRV-2026-0004 escalated to Level 2',
-          `The deadline passed without action, so the grievance moved from Level 1 to Level 2. New deadline: ${res4.toISOString()}.`,
+          `The deadline passed without action, so the grievance moved from Level 1 to Level 2. New deadline: ${formatIST(res4)} IST.`,
           esc4At),
       ],
     }));

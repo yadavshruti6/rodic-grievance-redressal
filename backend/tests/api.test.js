@@ -235,6 +235,25 @@ describe('grievance API', () => {
     // Officer can download it.
     r = await api(`/api/grievances/attachments/${att.id}/download`, json('GET', officerToken));
     assert.equal(r.status, 200);
+
+    // Defect (5 Dec 2026): the download audit row used to say
+    // field='attachment' for every file, so after an officer
+    // downloaded an internal file the contractor's audit trail
+    // exposed the internal filename, the officer's name and the
+    // timestamp. The row now says 'internal attachment' and
+    // visibleAudit() strips it — the contractor must see no trace
+    // of the download, while officers still do.
+    r = await api(`/api/grievances/${grievanceId}/audit`, json('GET', contractorToken));
+    const auditAfterDownload = await r.text();
+    assert.ok(!auditAfterDownload.includes('secret.txt'),
+      'internal attachment filename leaked to contractor via download audit row');
+    assert.ok(!JSON.parse(auditAfterDownload).some((a) => a.action === 'attachment_downloaded'),
+      'contractor must see no download audit row for the internal file');
+    r = await api(`/api/grievances/${grievanceId}/audit`, json('GET', officerToken));
+    const officerAuditAfterDownload = await r.json();
+    assert.ok(officerAuditAfterDownload.some((a) =>
+      a.action === 'attachment_downloaded' && a.field === 'internal attachment' && a.new_value === 'secret.txt'),
+      'officer should still see the internal-download audit entry');
   });
 
   it('pauses the clock while Awaiting contractor and shifts deadlines by exactly the paused working days', async () => {

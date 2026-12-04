@@ -1190,11 +1190,19 @@ router.get('/attachments/:attId/download', requireAuth, async (req, res, next) =
     // M-2: audit the download (scope 'admin' so it shows in the admin
     // trail, grievance_id so it also shows on the grievance's history).
     // Best-effort — a logging failure must not break the download.
+    // The field names the visibility — 'internal attachment' for
+    // internal files — so visibleAudit() strips internal-download
+    // entries from the contractor's view entirely, exactly like
+    // internal uploads. (Fix 5 Dec 2026: the row used to say
+    // 'attachment' for every file, so a contractor reading the audit
+    // trail learned an internal file's name, who downloaded it and
+    // when.)
     try {
+      const auditField = att.is_internal ? 'internal attachment' : 'attachment';
       await pool.query(
         `INSERT INTO audit_log (grievance_id, scope, actor_id, action, field, old_value, new_value)
-         VALUES ($1, 'admin', $2, 'attachment_downloaded', 'attachment', NULL, $3)`,
-        [att.grievance_id, req.user.id, att.filename]
+         VALUES ($1, 'admin', $2, 'attachment_downloaded', $3, NULL, $4)`,
+        [att.grievance_id, req.user.id, auditField, att.filename]
       );
     } catch (auditErr) { console.error('[api] download audit failed:', auditErr.message); }
     res.download(filePath, att.filename);

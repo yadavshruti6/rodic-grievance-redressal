@@ -636,7 +636,7 @@ export function SlaVisual({ g }) {
           : resolved
             ? <span className="chip ontrack"><CheckCircle2 size={12} aria-hidden="true" /> Resolved — no live deadline</span>
             : <span className="chip ontrack"><Clock3 size={12} aria-hidden="true" /> {typeof left === 'number' ? `${left} working day${left === 1 ? '' : 's'} left` : 'Deadline open'}</span>}
-        {currentlyPaused && <span className="chip paused"><Pause size={12} aria-hidden="true" /> Clock paused now{pauseStart ? ` — since ${fmtDay(g.pause_start_date)}` : ''}</span>}
+        {currentlyPaused && <span className="chip paused"><Pause size={12} aria-hidden="true" /> Clock paused now{pauseStartKey ? ` — since ${fmtDay(g.pause_start_date)}` : ''}</span>}
         {pausedDays > 0 && <span className="chip">Total paused: {pausedDays} working day{pausedDays === 1 ? '' : 's'}</span>}
         {typeof age === 'number' && <span className="chip">Age: {age} working days</span>}
       </div>
@@ -675,14 +675,15 @@ export function SlaVisual({ g }) {
  * and the deadline that applies at that stage. Only the CURRENT
  * level's deadline is a stored date (the grievance's resolve
  * deadline); completed stages show when they were escalated, and
- * pending stages note the 5-working-day window the rules give them.
+ * pending stages note the window the rules give them (7 working days
+ * at L1, 5 at L2/L3).
  */
 export function EscalationJourney({ g, audit }) {
   if (!g) return null;
   const escalations = (audit || []).filter((a) => a.action === 'escalate' && a.field === 'level');
   const escRow = (lvl) => escalations.find((a) => Number(a.new_value) === lvl);
   const stages = [
-    { lvl: 1, name: 'Level 1 — Package Engineer', window: '5 working days from SLA start' },
+    { lvl: 1, name: 'Level 1 — Package Engineer', window: '7 working days from SLA start' },
     { lvl: 2, name: 'Level 2 — Project Director', window: '5 working days from escalation' },
     { lvl: 3, name: 'Level 3 — Chief Engineer', window: '5 working days from escalation' },
   ];
