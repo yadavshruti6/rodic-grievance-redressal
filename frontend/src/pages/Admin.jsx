@@ -1,9 +1,9 @@
-import { useEffect, useState, useCallback } from 'react';
+import { useEffect, useState, useCallback, useRef } from 'react';
 import { Sun, Moon, Map, Mail, ScrollText, Eye, EyeOff, KeyRound, ShieldCheck, UserRound, Building2, Info, CalendarDays } from 'lucide-react';
 import { api, fetchAdminAudit, deleteAdminPackage, deleteAdminHoliday, getLastServerTime, fmtDate, fmtDay, fmtValue, CATEGORIES, roleLabel } from '../api.js';
 import { demoEnabled } from '../demo.js';
 import { readStoredTheme, writeStoredTheme } from '../theme.js';
-import { Spinner, EmptyState, RoutingMatrix, WorkingDayCalendar, ActivityTimeline, workingDayStrip } from '../components.jsx';
+import { Spinner, EmptyState, RoutingMatrix, WorkingDayCalendar, ActivityTimeline, workingDayStrip, useModalFocus } from '../components.jsx';
 
 /** Format a Date as a `datetime-local` value in IST (for the test-clock input). */
 function toDateTimeLocalIST(d) {
@@ -78,7 +78,7 @@ function parsePastedDate(text) {
  * Packages moved out of the Users tab into their own tab — the sidebar
  * has a "Packages & Routing" item, so packages need a real destination.
  */
-export default function Admin({ initialTab = 'routing', title, subtitle, visibleTabs }) {
+export default function Admin({ initialTab = 'routing', title, subtitle, visibleTabs, theme, onThemeChange }) {
   const [tab, setTab] = useState(initialTab);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
@@ -118,6 +118,11 @@ export default function Admin({ initialTab = 'routing', title, subtitle, visible
   // browser and need no native-dialog handler. { kind: 'package', code }
   // or { kind: 'holiday', id, label }.
   const [pendingDelete, setPendingDelete] = useState(null);
+  // 100/100 polish: the delete-confirm dialog manages focus (hook in
+  // components.jsx) — focus moves into the dialog on open, Tab stays
+  // inside it, Escape cancels, and focus returns to the Delete button
+  // that opened it.
+  const deleteDialogRef = useModalFocus(!!pendingDelete, () => setPendingDelete(null));
   // Defect 17, fixed 1 Dec 2026: the server's current time used to come
   // from the HTTP Date header of the last API response (api.js captures
   // it) — but browsers cannot read that header cross-origin, so the
@@ -126,12 +131,18 @@ export default function Admin({ initialTab = 'routing', title, subtitle, visible
   // its JSON body; the header is only a fallback for an older backend.
   const [serverTime, setServerTime] = useState(null);
   const [effectiveNow, setEffectiveNow] = useState(null);
-  // Settings tab: the theme preference lives in localStorage (theme.js)
-  // and applies to the whole app immediately — the same toggle as the
-  // top navigation, so the two can never disagree.
-  const [themePref, setThemePref] = useState(() => readStoredTheme());
+  // Settings tab: App owns the theme — its state drives the topbar
+  // icon and the footer switch. When App passes its theme + setter,
+  // the Settings buttons call straight into App, so the two can never
+  // disagree. The pre-100/100 bug was that this tab wrote localStorage
+  // and <html data-theme> directly while App's state stayed stale, so
+  // the topbar icon showed the old theme until reload. Without the
+  // props (standalone use / tests) it falls back to local state.
+  const [localThemePref, setLocalThemePref] = useState(() => readStoredTheme());
+  const themePref = theme ?? localThemePref;
   const applyThemePref = (t) => {
-    setThemePref(t);
+    if (onThemeChange) { onThemeChange(t); return; }
+    setLocalThemePref(t);
     writeStoredTheme(t);
     document.documentElement.setAttribute('data-theme', t);
   };
@@ -152,31 +163,40 @@ export default function Admin({ initialTab = 'routing', title, subtitle, visible
     } catch { /* keep the last known server time */ }
   }, [applyClockResponse]);
 
+  // 100/100 polish: the old load() fired all 9 admin endpoints in one
+  // Promise.all behind a single spinner — one failure blanked the whole
+  // page with a bare error and no way back. Each endpoint now loads
+  // independently (Promise.allSettled): sections that succeed render,
+  // the ones that fail are named in the error banner, and the banner
+  // carries a Retry button. The full-page spinner shows only on the
+  // very first load; a reload (e.g. after adding a rule) keeps the
+  // current data on screen instead of unmounting the page.
+  const loadedOnce = useRef(false);
   const load = useCallback(async () => {
-    setLoading(true);
+    if (!loadedOnce.current) setLoading(true);
     setError('');
-    try {
-      const [r, h, u, p, c, o, co, au, lv] = await Promise.all([
-        api('/api/admin/routing'),
-        api('/api/admin/holidays'),
-        api('/api/admin/users'),
-        api('/api/packages'),
-        api('/api/admin/test-clock'),
-        api('/api/admin/outbox'),
-        api('/api/admin/companies'),
-        fetchAdminAudit(),
-        api('/api/admin/leave'),
-      ]);
-      setRules(r); setHolidays(h); setUsers(u); setPackages(p); setCompanies(co);
-      setLeaveRows(lv);
-      applyClockResponse(c);
-      setOutbox(o);
-      setAdminAudit(au);
-    } catch (err) {
-      setError(err.message || 'Could not load admin data');
-    } finally {
-      setLoading(false);
+    const jobs = [
+      { label: 'routing rules', run: () => api('/api/admin/routing'), apply: setRules },
+      { label: 'holidays', run: () => api('/api/admin/holidays'), apply: setHolidays },
+      { label: 'users', run: () => api('/api/admin/users'), apply: setUsers },
+      { label: 'packages', run: () => api('/api/packages'), apply: setPackages },
+      { label: 'test clock', run: () => api('/api/admin/test-clock'), apply: applyClockResponse },
+      { label: 'outbox', run: () => api('/api/admin/outbox'), apply: setOutbox },
+      { label: 'companies', run: () => api('/api/admin/companies'), apply: setCompanies },
+      { label: 'admin audit', run: () => fetchAdminAudit(), apply: setAdminAudit },
+      { label: 'leave', run: () => api('/api/admin/leave'), apply: setLeaveRows },
+    ];
+    const results = await Promise.allSettled(jobs.map((j) => j.run()));
+    const failed = [];
+    results.forEach((r, i) => {
+      if (r.status === 'fulfilled') jobs[i].apply(r.value);
+      else failed.push(jobs[i].label);
+    });
+    if (failed.length > 0) {
+      setError(`Could not load: ${failed.join(', ')}. The sections that loaded are shown below — retry to load the missing ones.`);
     }
+    loadedOnce.current = true;
+    setLoading(false);
   }, [applyClockResponse]);
 
   useEffect(() => { load(); }, [load]);
@@ -473,14 +493,19 @@ export default function Admin({ initialTab = 'routing', title, subtitle, visible
         <button className="btn ghost" onClick={runSweep} disabled={busy}>▶ Run escalation sweep now</button>
       </div>
 
-      {error && <div className="err" role="alert">{error}</div>}
+      {error && (
+        <div className="err" role="alert">
+          {error}{' '}
+          <button className="btn ghost small" type="button" onClick={load} disabled={loading}>Retry</button>
+        </div>
+      )}
       {notice && <div className="ok" role="status">{notice}</div>}
 
       {/* Fix pass 10: in-app delete confirmation. Rendered above the tabs
           so it is visible whichever tab the delete came from. */}
       {pendingDelete && (
         <div className="modal-backdrop">
-          <div className="modal" role="alertdialog" aria-modal="true" aria-labelledby="delete-confirm-title">
+          <div className="modal" role="alertdialog" aria-modal="true" aria-labelledby="delete-confirm-title" ref={deleteDialogRef} tabIndex={-1}>
             <h3 id="delete-confirm-title">
               {pendingDelete.kind === 'package'
                 ? `Delete package ${pendingDelete.code}?`

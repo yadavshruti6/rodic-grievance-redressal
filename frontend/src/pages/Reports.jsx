@@ -175,7 +175,7 @@ export default function Reports({ onOpen }) {
         <KpiCard icon={<AlertTriangle size={18} />} tone="red" label="SLA breached" value={t.breached} />
         <KpiCard icon={<Clock3 size={18} />} tone="amber" label="Avg resolution time" value={data.avg_resolution_time_working_days ?? '—'} hint="working days (pause-adjusted)" />
         <KpiCard icon={<AlertTriangle size={18} />} tone="red" label="Breach rate" value={breachRate == null ? '—' : `${breachRate}%`} hint={handledTotal > 0 ? `${t.breached} of ${handledTotal} handled breached` : 'No handled cases yet'} />
-        <KpiCard icon={<CheckCircle2 size={18} />} tone="green" label="Avg satisfaction" value={avgSatisfaction == null ? '—' : `${avgSatisfaction}/5`} hint={ratings.length > 0 ? `From ${ratings.length} contractor rating${ratings.length === 1 ? '' : 's'}` : 'No ratings left yet'} />
+        <KpiCard icon={<CheckCircle2 size={18} />} tone="green" label="Avg satisfaction" value={avgSatisfaction == null ? '—' : `${avgSatisfaction}/5`} hint={ratings.length > 0 ? `From ${ratings.length} contractor rating${ratings.length === 1 ? '' : 's'}${trendNote ? ` — ${trendNote}` : ''}` : 'No ratings left yet'} />
       </div>
 
       <div className="grid-2">
@@ -187,7 +187,10 @@ export default function Reports({ onOpen }) {
         </div>
         <div className="card">
           <h2>Contractor satisfaction</h2>
-          <p className="sub">Ratings contractors left on closed grievances — real ratings only.</p>
+          {/* 100/100 polish: the ratings come from the same capped
+              100-row sample as the trend charts, so the sample caption
+              belongs here too — the old sub never said so. */}
+          <p className="sub">Ratings contractors left on closed grievances — real ratings only.{trendNote ? ` ${trendNote}` : ''}</p>
           <RatingSummary ratings={ratings} />
         </div>
       </div>
@@ -225,7 +228,11 @@ export default function Reports({ onOpen }) {
         </div>
         <div className="card">
           <h2>Open by package</h2>
-          <p className="sub">Share of open cases per package, from the live list.{trendNote ? ` ${trendNote}` : ''}</p>
+          {/* 100/100 polish: the donut counts open cases from the same
+              capped 100-row sample as the trend charts — the old sub
+              said "from the live list", which is only true when the
+              caseload fits in the sample. The caption now says so. */}
+          <p className="sub">Share of open cases per package.{trendNote ? ` ${trendNote}` : ''}</p>
           {packageItems.length === 0 ? (
             <EmptyState icon={<FolderKanban size={34} />} title="Nothing open" text="No open grievances to split by package." />
           ) : (

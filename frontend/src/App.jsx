@@ -319,24 +319,24 @@ export default function App() {
             <Reports onOpen={(id, number) => nav('detail', { id, number })} />
           )}
           {view.name === 'packages' && isAdmin && (
-            <Admin initialTab="routing" title="Packages & Routing" subtitle="Routing rules (category + package → officers per level) and the package list. The latest rule is used when a grievance is raised; older cases keep their snapshot." visibleTabs={['routing', 'packages']} />
+            <Admin initialTab="routing" title="Packages & Routing" subtitle="Routing rules (category + package → officers per level) and the package list. The latest rule is used when a grievance is raised; older cases keep their snapshot." visibleTabs={['routing', 'packages']} theme={theme} onThemeChange={setTheme} />
           )}
           {view.name === 'holidays' && isAdmin && (
-            <Admin initialTab="holidays" title="Holiday Management" subtitle="Days the SLA clock skips, in addition to Sundays and 2nd / 4th Saturdays." visibleTabs={['holidays']} />
+            <Admin initialTab="holidays" title="Holiday Management" subtitle="Days the SLA clock skips, in addition to Sundays and 2nd / 4th Saturdays." visibleTabs={['holidays']} theme={theme} onThemeChange={setTheme} />
           )}
           {view.name === 'users' && isAdmin && (
-            <Admin initialTab="users" title="User Management" subtitle="Officers, contractors and admins." visibleTabs={['users']} />
+            <Admin initialTab="users" title="User Management" subtitle="Officers, contractors and admins." visibleTabs={['users']} theme={theme} onThemeChange={setTheme} />
           )}
           {view.name === 'audit' && isAdmin && (
-            <Admin initialTab="audit" title="Audit Logs" subtitle="Every admin config change — users, packages and routing rules — who made it and when." visibleTabs={['audit']} />
+            <Admin initialTab="audit" title="Audit Logs" subtitle="Every admin config change — users, packages and routing rules — who made it and when." visibleTabs={['audit']} theme={theme} onThemeChange={setTheme} />
           )}
           {view.name === 'clock' && isAdmin && (
-            <Admin initialTab="clock" title="Test Clock" subtitle="Move the server clock forward to verify SLA expiry and escalation without waiting days. Development only — disabled on the live deployment." visibleTabs={['clock']} />
+            <Admin initialTab="clock" title="Test Clock" subtitle="Move the server clock forward to verify SLA expiry and escalation without waiting days. Development only — disabled on the live deployment." visibleTabs={['clock']} theme={theme} onThemeChange={setTheme} />
           )}
           {view.name === 'settings' && isAdmin && (
-            <Admin initialTab="settings" title="Settings" subtitle="Portal preferences and build information." visibleTabs={['settings']} />
+            <Admin initialTab="settings" title="Settings" subtitle="Portal preferences and build information." visibleTabs={['settings']} theme={theme} onThemeChange={setTheme} />
           )}
-          {view.name === 'admin' && isAdmin && <Admin />}
+          {view.name === 'admin' && isAdmin && <Admin theme={theme} onThemeChange={setTheme} />}
           {view.name === 'notifications' && (
             <Notifications onOpen={(id, number) => nav('detail', { id, number })} onRead={refreshUnread} />
           )}

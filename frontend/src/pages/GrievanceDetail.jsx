@@ -7,7 +7,7 @@ import { api, cachedApi, invalidateCache, apiUrl, fmtDate, fmtDay, fmtValue } fr
 import { isNumericId } from '../router.js';
 import {
   Spinner, EmptyState, StatusBadge, LevelBadge, CategoryLabel, SlaCountdown, ProgressBar,
-  SlaVisual, EscalationJourney, AttachmentCards, ActivityTimeline,
+  SlaVisual, EscalationJourney, AttachmentCards, ActivityTimeline, useModalFocus,
 } from '../components.jsx';
 
 const ACTION_LABELS = {
@@ -112,6 +112,11 @@ export default function GrievanceDetail({ user, id, onBack, onOpen, onNotFound }
     if (preview?.url) URL.revokeObjectURL(preview.url);
     setPreview(null);
   };
+  // 100/100 polish: the image-preview dialog manages focus (hook in
+  // components.jsx) — focus moves into the dialog on open, Tab stays
+  // inside it, Escape closes it, and focus returns to the preview
+  // button that opened it.
+  const previewDialogRef = useModalFocus(!!preview, closePreview);
 
   const isContractor = user.role === 'contractor';
   const isOfficer = user.role.startsWith('officer') || user.role === 'admin';
@@ -384,17 +389,21 @@ export default function GrievanceDetail({ user, id, onBack, onOpen, onNotFound }
         </div>
       </div>
 
-      {/* Mockup pattern: Details / Timeline / Attachments / Notes tabs.
-          The sections stay on one page (nothing is hidden); a tab scrolls
-          to its section, so deep content is one click away. */}
-      <div className="tabs" role="tablist" aria-label="Grievance sections">
+      {/* Mockup pattern: Details / Timeline / Attachments / Notes links.
+          The sections stay on one page (nothing is hidden); a button
+          scrolls to its section, so deep content is one click away.
+          100/100 polish: these used to carry role=tablist / role=tab,
+          but they are in-page navigation, not tabs (no tabpanels, no
+          selection state) — the tab roles misled screen readers.
+          Plain buttons in a labelled group now. */}
+      <div className="tabs" role="group" aria-label="Grievance sections">
         {[
           ['sec-details', 'Details'],
           ['sec-timeline', 'Timeline'],
           ['sec-attachments', 'Attachments'],
           ['sec-notes', isContractor ? 'Notes' : 'Internal notes'],
         ].map(([id, label]) => (
-          <button key={id} role="tab" type="button"
+          <button key={id} type="button"
             onClick={() => document.getElementById(id)?.scrollIntoView({ behavior: 'smooth', block: 'start' })}>
             {label}
           </button>
@@ -654,7 +663,7 @@ export default function GrievanceDetail({ user, id, onBack, onOpen, onNotFound }
 
       {preview && (
         <div className="modal-backdrop" onClick={closePreview}>
-          <div className="modal" role="dialog" aria-modal="true" aria-label={`Preview of ${preview.name}`}
+          <div className="modal" role="dialog" aria-modal="true" aria-label={`Preview of ${preview.name}`} ref={previewDialogRef} tabIndex={-1}
             onClick={(e) => e.stopPropagation()} style={{ maxWidth: 640 }}>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, marginBottom: 12 }}>
               <h3 style={{ margin: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{preview.name}</h3>

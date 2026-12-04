@@ -34,6 +34,7 @@
   --line-soft: #eef0f3;
   --charcoal: #17191f;
   --charcoal-2: #222630;
+  --chart-dark: #17191f; /* darkest chart segment (stacked L3, donut charcoal) — light theme */
   --accent: #f47721;
   --accent-hover: #d96314;
   --accent-text: #b85a10;
@@ -83,6 +84,11 @@
   --line-soft: #2a2f3a;
   --charcoal: #17191f;
   --charcoal-2: #222630;
+  /* 100/100 polish: the darkest chart segment was #17191f in both
+     themes — on the dark card (#292E38) that is 1.29:1, nearly
+     invisible. In dark mode the segment is a light grey instead
+     (7.3:1 on the card, 6.3:1 on the donut track). */
+  --chart-dark: #b9bec8;
   --accent: #f47721;
   --accent-hover: #ff923d;
   --accent-text: #ff923d;

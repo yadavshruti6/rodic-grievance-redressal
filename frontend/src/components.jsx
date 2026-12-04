@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import {
   Paperclip, FileText, Image as ImageIcon, Download, Eye, Pause,
   CalendarDays, AlertTriangle, CheckCircle2, Clock3, Info,
@@ -33,6 +33,62 @@ export function EmptyState({ icon, title, text, action }) {
       {action}
     </div>
   );
+}
+
+/**
+ * Focus management for the app's in-app dialogs (100/100 polish).
+ *
+ * The delete-confirm (Admin) and image-preview (GrievanceDetail)
+ * dialogs used to open with focus still on the page behind them: a
+ * keyboard user had to Tab through the whole page to reach the dialog,
+ * Escape did nothing, and closing dropped focus nowhere in particular.
+ *
+ * useModalFocus(open, onClose) returns a ref for the dialog element.
+ * While open it: focuses the dialog itself (the element needs
+ * tabIndex={-1}), traps Tab inside it, closes on Escape, and returns
+ * focus to whatever had it before the dialog opened. The onClose
+ * callback is read through a ref so the effect does not re-run (and
+ * yank focus back) on every parent render.
+ */
+export function useModalFocus(open, onClose) {
+  const ref = useRef(null);
+  const previouslyFocused = useRef(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+  useEffect(() => {
+    if (!open) return undefined;
+    previouslyFocused.current = document.activeElement;
+    const node = ref.current;
+    node?.focus();
+    const onKey = (e) => {
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        onCloseRef.current?.();
+        return;
+      }
+      if (e.key !== 'Tab' || !node) return;
+      const list = Array.from(
+        node.querySelectorAll('button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])'),
+      ).filter((el) => !el.disabled);
+      if (list.length === 0) { e.preventDefault(); return; }
+      const first = list[0];
+      const last = list[list.length - 1];
+      if (e.shiftKey && document.activeElement === first) {
+        e.preventDefault();
+        last.focus();
+      } else if (!e.shiftKey && document.activeElement === last) {
+        e.preventDefault();
+        first.focus();
+      }
+    };
+    document.addEventListener('keydown', onKey, true);
+    return () => {
+      document.removeEventListener('keydown', onKey, true);
+      const prev = previouslyFocused.current;
+      if (prev && typeof prev.focus === 'function') prev.focus();
+    };
+  }, [open]);
+  return ref;
 }
 
 /** Horizontal bar list: [{label, value, max, tone}] */
@@ -127,7 +183,10 @@ export function SlaCountdown({ g }) {
 const DONUT_TONES = {
   accent: '#f47721',
   highlight: '#ff923d',
-  charcoal: '#17191f',
+  // 100/100 polish: the charcoal slice was a literal #17191f in both
+  // themes — 1.29:1 on a dark card, nearly invisible. It now follows
+  // the --chart-dark token (light grey in dark mode, 7.3:1).
+  charcoal: 'var(--chart-dark)',
   soft: '#ff923d',
   grey: '#b5bbc6',
   amber: '#f5a623',
@@ -386,7 +445,10 @@ export function TrendChart({ points }) {
 /** Stacked bars (Extrive pattern): one column per month, segments
  * stacked by level. `items`: [{label, segments: [{value, color, label}]}].
  * Hovering a column shows the segment breakdown in a tooltip. */
-const STACK_COLORS = { 1: '#f47721', 2: '#ff923d', 3: '#17191f' };
+// 100/100 polish: Level 3 was a literal #17191f in both themes — on a
+// dark card that is 1.29:1, nearly invisible. It now follows the
+// --chart-dark token (light grey in dark mode, 7.3:1 on the card).
+const STACK_COLORS = { 1: '#f47721', 2: '#ff923d', 3: 'var(--chart-dark)' };
 export function StackedBars({ items }) {
   const [hover, setHover] = useState(null);
   const max = Math.max(1, ...items.map((c) => c.segments.reduce((s, g) => s + g.value, 0)));
@@ -421,7 +483,7 @@ export function StackedBars({ items }) {
       <div className="legend" aria-label="Stacked bar legend">
         <span><i className="swatch" style={{ background: 'var(--accent)' }} aria-hidden="true" />Level 1</span>
         <span><i className="swatch" style={{ background: 'var(--accent-light)' }} aria-hidden="true" />Level 2</span>
-        <span><i className="swatch" style={{ background: '#17191f' }} aria-hidden="true" />Level 3</span>
+        <span><i className="swatch" style={{ background: 'var(--chart-dark)' }} aria-hidden="true" />Level 3</span>
       </div>
     </div>
   );
