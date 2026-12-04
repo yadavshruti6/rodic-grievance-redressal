@@ -16,7 +16,8 @@ an escalation happen in minutes instead of days.
 
 This project came together in a single focused build session — one overnight
 shift, start to finish. The brief landed in the evening; by the next morning
-there was a working portal, 86 backend + 39 frontend tests passing (after the 3 Dec 2026 redesign; 21 at first build), and a deployment plan. That pace
+there was a working portal, 137 backend + 46 frontend tests passing (after the
+3 Dec 2026 redesign and full-brief hardening; 21 at first build), and a deployment plan. That pace
 was only possible because the hard part was done first: before writing any UI,
 the SLA rules were pinned down on paper — what counts as a working day, when
 the clock starts, when it pauses, and exactly what "escalate" means. The
@@ -113,8 +114,24 @@ The API container applies the schema and seeds demo data on first boot
 (`SEED_ON_BOOT=true` in `docker-compose.yml` — first boot only; seeding
 resets the demo tables, so never enable it on a database with real data).
 
-> Docker is **not** available in the build VM, so `docker-compose.yml` was
-> validated for syntax only. The local run below is the verified path.
+> **Docker status (3 Dec 2026, honest):** `docker compose up --build`
+> end-to-end is **not yet verified** — it could not run on the build VM.
+> The daemon there starts only with
+> `--bridge=none --iptables=false --storage-driver=vfs`, and even then no
+> container can start: the VM has no `CAP_NET_ADMIN` (bridge creation and
+> iptables both fail with "Operation not permitted") and joining a
+> namespace with `setns` is blocked (`nsenter` into a freshly created
+> namespace fails the same way, and `docker run` fails in runc with
+> "join container mntns: setns: operation not permitted"). Run it on a
+> normal Docker host instead. What *was* verified on 3 Dec 2026, natively
+> via the local run below against a scratch database: the schema migrates
+> and seeds on boot (10 users, 8 grievances), all demo logins work, and
+> the test-clock escalation runs L1→L2→L3→Breached with exactly one
+> escalation row per level and nothing duplicated across two sweeps after
+> an API restart. `docker-compose.yml` itself is syntax-validated
+> (`docker compose config` passes) and documents the worker decision:
+> the `api` process is the worker (in-process 60 s scheduler + boot
+> sweep), so there is no separate worker service.
 
 ### Hosted deployment — live
 
@@ -146,9 +163,11 @@ live app.
 >   went blank. If the migration fails, the server refuses to start
 >   instead of serving against a stale schema.
 > - **Demo accounts:** every demo account uses the password `rodic123`,
->   published in this README for evaluation. Change these passwords before
->   any real use; the demo-user list endpoint (`GET /api/auth/demo-users`)
->   returns 404 in production.
+>   published in this README for evaluation. In a production build the
+>   sign-in screen shows **no demo accounts and no demo password** (gated
+>   to dev/localhost); type the credentials from this README instead.
+>   Change these passwords before any real use; the demo-user list endpoint
+>   (`GET /api/auth/demo-users`) returns 404 in production.
 > - **Demo data:** every company, package, officer and grievance in the seed
 >   data is clearly-labelled sample data for the case-study evaluation. No
 >   real contractor or project data is included.
@@ -178,15 +197,21 @@ Environment variables (see `backend/.env.example` and
 
 | Variable | Where | Default | Notes |
 | --- | --- | --- | --- |
-| `DATABASE_URL` | backend | `postgres://rodic:rodic@127.0.0.1:5432/rodic` | PostgreSQL connection |
+| `DATABASE_URL` | backend | `postgres://rodic:rodic@127.0.0.1:5432/rodic` | PostgreSQL connection (required in production — the server refuses to start without it) |
 | `PORT` | backend | `4000` | API port |
 | `NODE_ENV` | backend | `development` | `development` = demo mode (demo-user list + test clock). `production` = demo-user list disabled, test clock ignored, real time only |
+| `CORS_ORIGINS` | backend | `http://localhost:5173,http://localhost:8080` + production Vercel origin | Comma-separated exact origins; anything else is rejected |
+| `CRON_SECRET` | backend | _(none)_ | Long random value; required for the unattended sweep caller (`POST /api/admin/sweep`). Compared in constant time |
+| `RODIC_VARIANT` | backend | _(none)_ | `A`, `B`, `C` or `D` to activate one variant; empty = core rules only |
+| `SEED_ON_BOOT` | backend (Docker) | `false` | `true` seeds demo data on first boot only — never enable on a database with real data |
 | `VITE_API_URL` | frontend | _(empty)_ | Leave empty for local dev / Docker (proxied). Set to the deployed API URL for hosted frontends — live value: `https://rodic-grievance-redressal.onrender.com` |
 
 ## Demo logins
 
-Every demo account uses the password **`rodic123`**. Click any account on the
-sign-in screen to fill it in.
+Every demo account uses the password **`rodic123`**. In dev/Docker, click any
+account on the sign-in screen to fill it in; in a production build the
+demo list is hidden (see Security design) and the credentials below must
+be typed in.
 
 | Role | Who | Email |
 | --- | --- | --- |
@@ -246,11 +271,23 @@ their own company's grievances.
                                        └────────────────────┘
 ```
 
-- **Auth:** email + password (bcrypt, cost 10, with a transparent
-  upgrade for older SHA-256 hashes on login), DB-backed session tokens,
-  role-based access (`admin`, `officer_l1/l2/l3`, `contractor`), and
-  login rate limiting (5 failed attempts in 15 minutes per email+IP →
-  429 with `Retry-After`).
+- **Auth:** email + password (bcrypt, cost 12; the old unsalted SHA-256
+  fallback is deleted — a boot migration re-hashes the seeded demo
+  password to bcrypt and flags any other legacy hash for a forced reset),
+  DB-backed session tokens (only the SHA-256 of the token is stored, never
+  the raw token), role-based access (`admin`, `officer_l1/l2/l3`,
+  `contractor`), and login rate limiting (5 failed attempts in 15 minutes
+  per email+IP → 429 with `Retry-After`). New users need a password of
+  ≥12 characters with a letter and a digit (never the demo password);
+  `POST /api/auth/change-password` and `POST /api/auth/logout-all`
+  (invalidates every session) are available. Security headers via helmet
+  (incl. a tight Content-Security-Policy) and a restrictive CORS allowlist
+  (exact origins only, no credentials) are enforced server-side, with the
+  same headers mirrored in `frontend/vercel.json` — with one deliberate
+  difference: the frontend CSP allows `connect-src` to the Render API
+  origin (`https://rodic-grievance-redressal.onrender.com`), because the
+  deployed frontend calls that API cross-origin; a literal
+  `connect-src 'self'` there would block every production API call.
 - **SLA math:** all deadlines are computed in IST working days. A working day
   is Mon–Sat except Sundays, 2nd + 4th Saturdays, and rows in the `holidays`
   table. `addWorkingDays`/`workingDaysBetween` are pure functions and are
@@ -299,6 +336,15 @@ external caller every 5 minutes, not only by the in-process timer:
   with the `CRON_SECRET` bearer token set on the web service. Verified
   working: a correct token returns HTTP 200 with the sweep counts; a
   missing or wrong token returns 401.
+- **Verified firing (3 Dec 2026, ~10:29 IST):** the caller is enabled on
+  its 5-minute interval and its last 10 runs all finished successfully
+  with zero consecutive failures (last run 10:29:24 IST, next due
+  10:34:14 IST). The job stays silent on success and alerts the main
+  chat on any non-200, timeout or connection error, so a firing schedule
+  with no failure alert is the live evidence that the sweep endpoint is
+  answering — that is as far as the evidence goes without server logs.
+  The Render Cron Job itself remains unprovisioned (no free tier) by
+  design; see below.
 - **In-process fallback:** the web service also runs the sweep on a
   60-second timer and on boot, so escalations still happen while the
   service is awake even if the external caller is ever disabled. The
@@ -327,17 +373,49 @@ successful sweep prints the result and exits 0.
 
 ## Data model
 
-`companies`, `users` (role + company), `packages`, `holidays`,
-`routing_rules` (category + package → L1/L2/L3 officers, `effective_from`),
-`grievances` (number, status, level, three snapshot officer ids, current
-officer, submitted/sla-start/ack/resolve/original-resolve deadlines,
-`total_paused_working_days`, `breached`, `linked_grievance_id`),
-`notes` (`is_internal`), `attachments` (`is_internal`, stored on disk),
-`notifications` (channel `in_app`/`email`, `is_read`), `escalations`
-(unique per grievance + from-level), `audit_log` (append-only trigger;
-`scope` is `grievance` for grievance rows and `admin` for admin config
-changes, which have a NULL `grievance_id`),
-`sessions`, `settings` (test clock). Full DDL: `backend/schema.sql`.
+```mermaid
+erDiagram
+    companies ||--o{ users : "employs (contractors)"
+    companies ||--o{ grievances : "raises"
+    users ||--o{ grievances : "raises (raised_by_id)"
+    users ||--o{ grievances : "L1 officer"
+    users ||--o{ grievances : "L2 officer"
+    users ||--o{ grievances : "L3 officer"
+    users ||--o{ grievances : "current officer"
+    packages ||--o{ grievances : "about"
+    packages ||--o{ routing_rules : "routed by"
+    routing_rules }o--|| users : "L1/L2/L3 officers"
+    grievances ||--o{ notes : "has"
+    grievances ||--o{ attachments : "has"
+    grievances ||--o{ notifications : "notifies"
+    grievances ||--o{ escalations : "escalates"
+    grievances ||--o{ audit_log : "audited"
+    grievances }o--o| grievances : "linked_grievance_id"
+    users ||--o{ sessions : "holds"
+    users ||--o{ leave : "officer on leave"
+    users ||--o{ leave : "named alternate"
+```
+
+| Table | Key columns |
+| --- | --- |
+| `companies` | `id`, `name` |
+| `users` | `id`, `name`, `email` (unique), `password_hash` (bcrypt), `role` (`admin` / `officer_l1` / `officer_l2` / `officer_l3` / `contractor`), `company_id` (contractors only), `password_reset_required` |
+| `packages` | `code` (unique), `name` |
+| `holidays` | `day` (unique date), `label` — the working-day calendar |
+| `routing_rules` | `category`, `package_id`, `level1/2/3_officer_id`, `effective_from` — admin-editable; a grievance snapshots its three officers at creation, so later routing changes affect only new grievances |
+| `grievances` | `number` (`GRV-YYYY-NNNN`), `status`, `level`, `level1/2/3_officer_id` (snapshot), `current_officer_id`, `submitted_at`, `sla_start_date`, `ack_deadline`, `acknowledged_at`, `resolve_deadline`, `original_resolve_deadline`, `total_paused_working_days`, `total_paused_working_hours` (variant B), `breached`, `linked_grievance_id`, `satisfaction_rating`, `reopen_count` (variant C) |
+| `notes` | `grievance_id`, `body`, `is_internal`, `author_id` |
+| `attachments` | `grievance_id`, `stored_filename` (server-generated), `original_filename`, `mime_type`, `size_bytes`, `is_internal` — files live on disk under `backend/uploads/`, never served statically |
+| `notifications` | `grievance_id`, `recipient_id`, `kind`, `channel` (`in_app` / `email`), `status` (`pending` / `sent` / `failed`), `idempotency_key` (unique), `attempts`, `next_attempt_at` |
+| `escalations` | `grievance_id`, `from_level`, `to_level`, `at` — unique per (`grievance_id`, `from_level`), so a level is claimed exactly once |
+| `audit_log` | `grievance_id` (NULL for admin config changes), `scope` (`grievance` / `admin`), `actor_id`, `action`, `field`, `old_value`, `new_value`, `at` — append-only: a trigger blocks UPDATE/DELETE |
+| `sessions` | `token_hash` (SHA-256 of the bearer token), `user_id`, `expires_at` |
+| `settings` | `key`, `value` — test clock (`test_clock`, `test_clock_enabled`) and flags |
+| `leave` | `officer_id`, `alternate_id`, `from_date`, `to_date` — variant D; CHECKs (`alternate ≠ officer`, `from ≤ to`) + no-overlap rule in the route |
+
+Full DDL: `backend/schema.sql`. The server applies it idempotently on every
+boot (`src/index.js` → `runMigrations()`), including upgrades from older
+schemas (see `tests/migrate.test.js`).
 
 ## Tests
 
@@ -347,12 +425,17 @@ npm test
 ```
 
 ```
-ℹ pass 86
+ℹ pass 137
 ℹ fail 0
 ```
 
 - `tests/workingDays.test.js` — after-18:00 rollover, Sundays, 2nd/4th
-  Saturdays, DB holidays, pause shifting.
+  Saturdays, DB holidays, pause shifting, year-end and month-end
+  boundaries (Thu 31 Dec 2026 → ack Mon 4 Jan / resolve Mon 11 Jan 2027;
+  Fri 30 Oct → ack Mon 2 Nov / resolve Sat 7 Nov).
+- `tests/workingHours.test.js` — variant B working-hours engine (09:30–
+  18:00 IST, 17 h ack / 59.5 h L1 resolve / 42.5 h L2-L3 resolve, pause
+  shifts by paused working hours, escalation at the 42.5 h deadline).
 - `tests/duplicates.test.js` — subject similarity (exact, re-worded,
   unrelated), 30-day window.
 - `tests/variants.test.js` — all four variants inactive by default;
@@ -360,10 +443,15 @@ npm test
   dispute → Level 3, 3-day deadline), D (leave alternate resolution).
 - `tests/escalation.test.js` — deadline expiry escalates exactly once,
   survives a restart (re-run), L1→L2→L3→Breached chain; repeated and
-  concurrent sweeps never duplicate.
+  concurrent sweeps never duplicate; **no escalation at the exact
+  deadline instant** (strict `now > deadline`), escalation 1 s past it;
+  variant B (42.5 h deadline) and variant D (leave alternate) sweeps.
 - `tests/api.test.js` — full HTTP flow: create → acknowledge → pause →
   resume (deadline shifts exactly the paused working days) → resolve →
-  close; contractor visibility (internal note/attachment invisible in
+  close; **multi-cycle pause/resume** (each cycle shifts by exactly its
+  paused working days, total accumulated); **duplicate 30-day boundary**
+  (similar subject exactly at the window edge is shown, 1 s before is
+  excluded); contractor visibility (internal note/attachment invisible in
   payloads, direct download 403, officer download 200); duplicate warning;
   contractor audit shows friendly labels only; test-clock endpoint
   returns real server time in the body; variant A and C behaviour when
@@ -374,6 +462,9 @@ npm test
   breached filter, routing validation (null L2/L3 → 400), attachment
   audit rows (internal ones hidden from contractors), admin audit
   endpoint (admin-only, `scope='admin'`).
+- `tests/attachments.test.js` — attachment security: magic-byte
+  validation (PDF/PNG/JPEG/ZIP/OLE/text), extension + MIME + signature
+  checks, safe generated filenames, per-grievance quota, orphan sweep.
 - `tests/outbox.test.js` — `notify()` idempotency (same key twice inserts
   once, different key inserts again, no key inserts plainly);
   `processOutbox()` retry (success → sent; failure → attempt counted,
@@ -404,7 +495,7 @@ npm test
   Admin endpoints (audit/users/packages 200, empty-L2/L3 routing
   rule → 400 with the clear message).
 
-Frontend (new in fix pass 3, 1 Dec 2026):
+Frontend (3 Dec 2026, after the redesign + UI polish):
 
 ```bash
 cd frontend
@@ -412,7 +503,7 @@ npm test
 ```
 
 ```
-ℹ pass 19
+ℹ pass 46
 ℹ fail 0
 ```
 
@@ -424,6 +515,13 @@ npm test
 - `buildGrievanceQuery` (fix pass 7) — the list query builder: full
   filter + pagination query, empty filters omitted, no pagination params
   unless asked (the API returns the legacy bare array without them).
+- Dashboard helpers — monthly trend, SLA compliance and relative-time
+  formatting computed from real API data; theme preference persisted in
+  localStorage and restored after reload (the persistence bug caught live
+  on 3 Dec 2026 has a no-arg wiring regression test).
+- Demo gating (`src/demo.js`, 4 tests) — demo accounts render only in Vite
+  dev or on localhost/`*.local`; a production build shows no demo list and
+  no demo password (verified in a real browser against the production build).
 
 Verified numbers (live run, 30 Nov 2026): raise Fri 2026-12-04 17:00 IST
 (2026-12-07 Mon is a seeded holiday) → SLA start Fri 2026-12-04, ack
@@ -463,25 +561,44 @@ How it is wired (`backend/src/variants.js`, `RODIC_VARIANT` env var,
 default `null` = core rules):
 
 - `initialLevelFor(amount)` — used by the grievance-create route; returns
-  2 for amounts over Rs 25 lakh only when variant A is active.
-- `slaMode()` — returns `'working-hours'` only when variant B is active;
-  the working-hours engine is **not** implemented — when B is confirmed,
-  `computeDeadline` in `workingDays.js` gains a working-hours mode behind
-  this flag. Until then the app always counts working days.
+  2 for amounts over Rs 25 lakh only when variant A is active. A
+  high-value grievance then gets a 5-working-day L2 resolve deadline
+  (not 7), and its first escalation is L2→L3. Covered by
+  `tests/variants.test.js` + API/escalation tests.
+- `slaMode()` — returns `'working-hours'` only when variant B is active.
+  The working-hours engine **is implemented** (`backend/src/workingDays.js`:
+  09:30–18:00 IST window, 8.5 h per working day; budgets 17 h ack,
+  59.5 h L1 resolve, 42.5 h L2/L3 resolve; SLA start = next working
+  window; pause/resume shifts by paused working hours, tracked in
+  `total_paused_working_hours`): covered by 20 pure unit tests + API +
+  sweep tests in `tests/workingHours.test.js` and
+  `tests/escalation.test.js`. The hour budgets are a documented
+  assumption — the PDF gives working-day figures only, so 2 wd = 17 h,
+  7 wd = 59.5 h, 5 wd = 42.5 h. Until B is confirmed, the app always
+  counts working days.
 - `reopenPolicy(grievance)` — used by the reopen branch; redirects a
   second dispute to Level 3 with a 3-working-day deadline only when
-  variant C is active.
-- `resolveOfficer(rosteredId)` — returns the rostered officer unchanged
-  today; when variant D is confirmed, a `leave` table
-  (`officer_id`, `alternate_id`, `from_date`, `to_date`) is added and this
-  helper resolves the alternate — the grievance stores both ids so the
-  audit trail can show both names.
+  variant C is active, and maintains `reopen_count`. A second dispute
+  with variant C off reopens normally at the same level. Covered by API
+  tests.
+- `resolveOfficerOn(client, rosteredId, dateKey)` — used by the
+  grievance-create route and the escalation sweep; returns the rostered
+  officer unchanged unless variant D is active, in which case it looks
+  up the `leave` table: if the rostered officer is on leave that day,
+  routing goes to the named alternate (one level only, no chains; if the
+  alternate is themselves on leave that day, it falls back to the
+  rostered officer). The grievance keeps the rostered ids in its
+  snapshot and records the alternate in the audit trail. Admin leave
+  CRUD: `GET/POST/DELETE /api/admin/leave` (validates same role,
+  alternate ≠ officer, `from ≤ to`, no overlapping leave). Covered by
+  DB-free, API and sweep tests.
 
 Every variant-dependent code path is marked
 `VARIANT-DEPENDENT — inactive until Rodic confirms A/B/C/D` in code
 comments. Activation is one env var (`RODIC_VARIANT=A|B|C|D`); the
 variant hooks are covered by `tests/variants.test.js` (DB-free) and by
-API tests that activate A and C temporarily and reset to `null`.
+API/escalation tests that activate a variant temporarily and reset to
+`null`.
 
 > The README previously described variants A–D incorrectly (multi-package
 > grievances, auto-escalation to the Project Director, OTP tracking, CSV
@@ -518,9 +635,159 @@ Built after the core + panel tests, all covered by `tests/api.test.js`:
 - Seeded holidays include 2026-12-07 (Monday) to demonstrate a mid-week
   holiday skip.
 - Demo passwords are `rodic123` for every seed account; passwords are
-  bcrypt-hashed (cost 10) with login rate limiting (5 failures / 15 min
-  → 429). The token lives in localStorage and CORS is open — change the
-  passwords and harden auth before any real use. No real email is sent (outbox only).
+  bcrypt-hashed (cost 12) with login rate limiting (5 failures / 15 min
+  → 429). **In production the login page shows no demo accounts and no
+  demo password** (demo UI is gated to dev/localhost); the demo-user list
+  endpoint (`GET /api/auth/demo-users`) returns 404 in production.
+  Change the demo passwords before any real use. The auth token is a
+  Bearer token kept in `localStorage` (see "Known limitations" — the
+  HttpOnly-cookie migration is a documented follow-up, not yet done).
+  CORS is an exact-origin allowlist. No real email is sent (outbox only);
+  the UI says "Email delivery not configured" rather than showing email
+  as sent.
+- Variant hour budgets (variant B only): 2 wd = 17 h, 7 wd = 59.5 h,
+  5 wd = 42.5 h at 8.5 working hours per day — a documented assumption,
+  since the PDF gives working-day figures only.
+
+## API reference
+
+Base URL: `http://localhost:4000` locally, `https://rodic-grievance-redressal.onrender.com` live.
+Auth: `Authorization: Bearer <token>` (from `POST /api/auth/login`), except where noted.
+All errors are JSON `{ "error": "<message>" }`; 5xx responses are a generic
+`"Internal server error"` (no stack traces). List endpoints are scoped
+server-side — a contractor only ever sees their own company's rows.
+
+| Method + path | Who | What it does |
+| --- | --- | --- |
+| `GET /api/health` | anyone | `{ ok: true, service: "rodic-grievance-api" }` |
+| `POST /api/auth/login` | public (rate-limited) | Email + password → `{ token, user }`. 403 `password_change_required` if the account was flagged by the legacy-hash migration |
+| `POST /api/auth/change-password` | public (rate-limited) | Current password is the proof; on success invalidates ALL sessions. Enforces the password policy |
+| `POST /api/auth/logout` | any logged-in user | Invalidates this session |
+| `POST /api/auth/logout-all` | any logged-in user | Invalidates all sessions for the user |
+| `GET /api/auth/me` | any logged-in user | Public profile of the caller |
+| `GET /api/auth/demo-users` | dev only | Seeded demo accounts. **404 in production** |
+| `GET /api/grievances` | any logged-in user | Scoped list (contractor: own company; officer: grievances they serve; admin: all). Filters: `status`, `category`, `level`, `package_id`, `breached`, search `q`, `page`/`page_size` (paginated envelope) or bare array without page params |
+| `POST /api/grievances` | contractor | Create. Body: `package_id`, `category` (one of the exact 7), `subject` (≤500), `description` (≤20000), `amount_involved`, `related_reference`, `link_to` (integer), `confirm_duplicate`. Similar grievance within 30 days → 409 with the earlier grievance; `confirm_duplicate: true` creates it with a warning |
+| `GET /api/grievances/duplicates` | any logged-in user | Live duplicate probe while typing (`package_id`, `category`, `subject`). Officers are scoped to companies they serve (H-7) |
+| `GET /api/grievances/export.xlsx` | officer / admin | Excel register, same scoping as the list. Never contains internal notes |
+| `GET /api/grievances/:id` | any logged-in user (scoped) | Detail incl. deadlines, pause history, satisfaction. Contractors never receive internal notes/attachments in the payload |
+| `GET /api/grievances/:id/acknowledgement.pdf` | any logged-in user (scoped) | One-page PDF acknowledgement letter (public fields only) |
+| `GET /api/grievances/:id/audit` | any logged-in user (scoped) | Audit rows; contractors see friendly labels, never raw DB field names or internal-note entries |
+| `POST /api/grievances/:id/status` | officer / contractor (per transition) | State-machine transition (`to`, optional `reason`/`reply`). Invalid transitions → 400 with a clear reason. Accepts an `Idempotency-Key` header — a replay returns the current grievance with `duplicate: true` and notifies nothing twice |
+| `POST /api/grievances/:id/notes` | officer / admin | Add a note (`body` ≤10000, `is_internal`). Contractors cannot add internal notes |
+| `POST /api/grievances/:id/attachments` | officer / contractor (scoped) | Upload (≤25 MB each, ≤10 files / 100 MB per grievance; extension + declared MIME + magic-byte checked). Authorization runs BEFORE the upload touches disk — a 403 leaves nothing on disk |
+| `GET /api/grievances/attachments/:attId/download` | any logged-in user (scoped) | Download after ownership + internal-flag checks (contractor → 403 for internal files) |
+| `POST /api/grievances/:id/satisfaction` | raising contractor | One-time 1–5 star rating + optional comment on a Closed grievance (400 out of range, 409 second rating, 403 non-raiser) |
+| `GET /api/dashboard` | any logged-in user (scoped) | Open by level/category, ageing buckets (0–7 / 8–15 / 16–30 / 30+ working days), breach rate per officer, avg resolution time in working days. Optional `officer_id` + IST date-range filters |
+| `GET /api/notifications` | any logged-in user | Own in-app notifications |
+| `POST /api/notifications/:id/read` | owner | Mark one notification read |
+| `GET /api/notifications/unread-count` | any logged-in user | Unread count for the bell badge |
+| `GET /api/packages` | any logged-in user | Package list |
+| `GET /api/admin/users` · `POST /api/admin/users` | admin | List / create users. Create requires a password meeting the policy (≥12 chars, letter + digit, not the demo password) |
+| `GET /api/admin/packages` · `POST /api/admin/packages` · `DELETE /api/admin/packages/:code` | admin | Package CRUD (delete refused with a clear 400 while a grievance references the package) |
+| `GET /api/admin/holidays` · `POST /api/admin/holidays` · `DELETE /api/admin/holidays/:id` | admin | Working-day holiday calendar (real `YYYY-MM-DD` dates only) |
+| `GET /api/admin/routing` · `POST /api/admin/routing` | admin | Routing table (category + package → L1/L2/L3). Changes apply to NEW grievances only; existing ones keep their snapshot officers |
+| `GET /api/admin/leave` · `POST /api/admin/leave` · `DELETE /api/admin/leave/:id` | admin | Variant D leave table (officer, alternate, from/to). Validates same role, alternate ≠ officer, `from ≤ to`, no overlap |
+| `GET /api/admin/audit` | admin | Admin-scope audit rows (config changes) |
+| `GET /api/admin/outbox` · `POST /api/admin/outbox/retry` | admin | Email outbox listing + manual retry. Status is honest: rows are `pending` until a provider sends them — no provider is configured, so nothing is shown as sent |
+| `POST /api/admin/uploads/sweep` | admin | Deletes orphan upload files older than 1 h with no DB row |
+| `GET /api/admin/test-clock` · `POST /api/admin/test-clock` | admin, **dev only** | View/set the simulated server time. Returns `server_now` + `effective_now`. In production the endpoint refuses (400) instead of silently ignoring it |
+| `POST /api/admin/sweep` | admin **or** `CRON_SECRET` bearer | Runs the escalation sweep now; returns `{ escalated, breached, autoClosed, nudged, checked }` |
+
+## Role-permission matrix
+
+| Capability | Contractor | Officer L1 | Officer L2 | Officer L3 | Admin |
+| --- | --- | --- | --- | --- | --- |
+| Raise a grievance (own company) | ✅ | — | — | — | — |
+| View own company's grievances | ✅ | — | — | — | ✅ all |
+| View grievances they serve (as L1/L2/L3/current officer) | — | ✅ | ✅ | ✅ | ✅ |
+| View another company's grievances | ❌ (403/404) | ❌ | ❌ | ❌ | ✅ |
+| Acknowledge / move to Under review / request info | — | ✅ (own level) | ✅ (own level) | ✅ (own level) | — |
+| Reply to an info request (resumes the clock) | ✅ (own) | — | — | — | — |
+| Resolve | — | ✅ (own level) | ✅ (own level) | ✅ (own level) | — |
+| Accept resolution (Close) / dispute (Reopen) | ✅ (own) | — | — | — | — |
+| Internal notes + internal attachments (read/write/download) | ❌ never | ✅ | ✅ | ✅ | ✅ |
+| Duplicate probe (own company / companies served) | ✅ | ✅ scoped | ✅ scoped | ✅ scoped | ✅ |
+| Dashboard / reports | ✅ own company | ✅ served | ✅ served | ✅ served | ✅ all |
+| Excel export (public fields only) | ✅ own company | ✅ | ✅ | ✅ | ✅ |
+| Satisfaction rating at closure | ✅ (own, once) | — | — | — | — |
+| Test clock | — | — | — | — | ✅ dev only |
+| Routing / holidays / packages / users / leave / outbox | — | — | — | — | ✅ |
+| Run the escalation sweep | — | — | — | — | ✅ (+ `CRON_SECRET`) |
+
+Every rule above is enforced **server-side** on each route — the UI only
+reflects it. The state machine is enforced server-side too: a crafted API
+request for an invalid transition gets a 400 explaining why.
+
+## Security design
+
+- **Passwords:** bcrypt cost 12, no SHA-256 fallback (deleted 3 Dec 2026;
+  a boot migration re-hashes the seeded demo password and flags any other
+  legacy hash for a forced password change). Policy: ≥12 chars, ≥1 letter
+  + ≥1 digit, never the demo password. Login rate-limited (5 failures /
+  15 min per email+IP → 429 + `Retry-After`).
+- **Sessions:** DB-backed, 12 h expiry, only the SHA-256 of the token is
+  stored. Logout invalidates one session; logout-all invalidates every
+  session. **Known limitation (H-1, deferred, not hidden):** the token is
+  still a Bearer token in `localStorage`, not an HttpOnly cookie.
+  Cross-origin Vercel → Render would need `SameSite=None; Secure` +
+  credentialed CORS, and the change touches every frontend fetch and all
+  API tests — a high regression risk two days before the deadline, so it
+  was deferred with compensating controls (helmet + tight CSP, CORS
+  allowlist, hashed session storage, 12 h expiry, rate limiting).
+  Follow-up: move the token to an HttpOnly `Secure; SameSite=None`
+  cookie, set `credentials: 'include'` on the API client, and re-run the
+  full API + frontend suites before merging.
+- **Demo credentials in production (C-1, fixed):** the login page no
+  longer prints the demo password or lists demo accounts in a production
+  build (gated to dev/localhost); `GET /api/auth/demo-users` 404s in
+  production. Demo accounts still work in dev/Docker.
+- **Headers / CORS / errors:** helmet + tight CSP (default/script/connect
+  `'self'`), `X-Frame-Options: DENY`, restrictive CORS allowlist (exact
+  origins, no credentials), JSON 404s, generic 5xx messages (no stack
+  traces or secrets), `CRON_SECRET` compared in constant time,
+  production refuses to start without `DATABASE_URL`.
+- **Input / files:** all request bodies validated (400s, never 500s);
+  list search escapes LIKE wildcards; all SQL is parameterized (no
+  dynamic ORDER BY/columns). Attachments: extension + declared MIME +
+  magic-byte signature, 25 MB per file, 10 files / 100 MB per grievance,
+  server-generated safe filenames (no path traversal, no user-supplied
+  names trusted), authorization before the upload touches disk, internal
+  files never reachable by contractors, hourly orphan sweep.
+- **Audit:** login success/failure/rate-limit, logout, logout-all,
+  exports, downloads, holiday changes, test-clock changes and outbox
+  retries are all audited (best-effort, never blocks the operation).
+  The audit table is append-only (trigger blocks UPDATE/DELETE).
+- **Dependencies:** `npm audit` could **not** run on the build VM
+  (registry policy blocked it, 403 `policy_denied`, 3 Dec 2026) — dependency
+  vulnerabilities are **unverified, not clean**. Run `npm audit` on an
+  unblocked network before calling the deployment fully verified.
+  Production dependency versions are listed in the security audit
+  (`~/workspace/goals/2027-software-engineering-job-search/files/rodic-security-audit-2026-12-03.md`).
+
+## Known limitations (stated plainly)
+
+- **Escalation on the free tier:** the Render free instance sleeps when
+  idle, so the in-process 60 s scheduler stops with it. Production
+  escalation is driven by an external 5-minute caller (verified firing
+  3 Dec 2026); the Render Cron Job in `render.yaml` is deliberately
+  unprovisioned (no free tier — provisioning needs payment info).
+- **No real email:** notifications are recorded in the outbox + in-app;
+  email rows stay `pending` and the UI says email is not configured.
+  Nothing is ever shown as sent when it was not delivered.
+- **Auth token in `localStorage`** (H-1, see Security design) — the
+  HttpOnly-cookie migration is the one known follow-up.
+- **Free database expiry:** the Render Postgres free database expires
+  **30 Dec 2026** (migration to Supabase is a separate, in-progress
+  thread; it is not part of this repo's code).
+- **`docker compose up --build` end-to-end is not yet verified** on a
+  normal Docker host (the build VM cannot start containers — no
+  `CAP_NET_ADMIN`, `setns` blocked). The compose file is syntax-valid
+  and the same flows were verified natively.
+- **Demo recording is stale** (pre-redesign, `https://youtu.be/JEo-rZW1nms`)
+  — a re-record of the final UI is still to be done.
+- **Variant B hour budgets** (17 / 59.5 / 42.5 h) are a documented
+  assumption — the PDF gives working-day figures only.
 
 ## Project layout
 
@@ -531,18 +798,26 @@ rodic-case-study/
 ├── docker-compose.yml         # db + api + web (one command)
 ├── backend/                   # Node.js/Express + PostgreSQL
 │   ├── schema.sql             # full DDL incl. append-only audit trigger
-│   ├── src/                   # index, db, clock, workingDays, auth,
-│   │   ├── routes/            #   routes/, services/
-│   │   └── services/
-│   ├── tests/                 # 86 automated tests
+│   ├── src/                   # index, db, clock, workingDays, workingHours,
+│   │   ├── routes/            #   auth, variants, validate, attachments
+│   │   └── services/          #   routes/ (auth, grievances, admin,
+│   │                          #   dashboard, notifications), services/
+│   │                          #   (sla, escalation, duplicates,
+│   │                          #   notifications)
+│   ├── tests/                 # 137 automated tests
 │   ├── Dockerfile / docker-entrypoint.sh
 │   └── .env.example
-├── frontend/                  # React (Vite) SPA
-│   ├── src/                   # App, api client, components,
-│   │   └── pages/             #   Dashboard, Grievances, Detail,
-│   │                          #   NewGrievance, Admin, Notifications, Login
-│   ├── Dockerfile / nginx.conf
+├── frontend/                  # React (Vite) SPA — Plus Jakarta Sans +
+│   ├── src/                   #   Inter, Lucide icons, hand-rolled SVG
+│   │   └── pages/             #   charts from real API data
+│   │                          #   App, api client, components,
+│   │                          #   Dashboard, Grievances, Detail,
+│   │                          #   NewGrievance, Escalations, Reports,
+│   │                          #   Notifications, Admin, Settings,
+│   │                          #   Login, TestClock
+│   ├── Dockerfile / nginx.conf / vercel.json
 │   └── .env.example
+├── .github/workflows/ci.yml  # backend + frontend tests + build on push/PR
 └── docs/
     ├── ppt-outline.md         # 10–12 slide deck outline
     ├── recording-script.md    # 3–5 min screen-recording script
