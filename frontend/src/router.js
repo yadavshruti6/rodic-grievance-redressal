@@ -23,6 +23,7 @@
  *   /users                     → user management (admins only)
  *   /audit                     → audit logs (admins only)
  *   /clock                     → test clock (admins only)
+ *   /settings                  → settings (admins only)
  *   /admin                     → admin, all tabs (admins only)
  *   /notifications             → notifications
  *   anything else              → dashboard (never a blank page)
@@ -54,6 +55,7 @@ export function parseRoute(pathname, search = '') {
   if (path === '/users') return { name: 'users' };
   if (path === '/audit') return { name: 'audit' };
   if (path === '/clock') return { name: 'clock' };
+  if (path === '/settings') return { name: 'settings' };
   if (path === '/grievances/new') return { name: 'new' };
   if (path === '/grievances') {
     // Dashboard "view" shortcuts (level / ageing bucket) travel as
@@ -110,6 +112,8 @@ export function viewToPath(view) {
       return '/audit';
     case 'clock':
       return '/clock';
+    case 'settings':
+      return '/settings';
     case 'admin':
       return '/admin';
     case 'notifications':
@@ -128,7 +132,7 @@ export function viewToPath(view) {
  */
 export function routeView(view, user) {
   if (!view || typeof view.name !== 'string') return { name: 'dashboard' };
-  const adminOnly = ['admin', 'packages', 'holidays', 'users', 'audit', 'clock'];
+  const adminOnly = ['admin', 'packages', 'holidays', 'users', 'audit', 'clock', 'settings'];
   if (adminOnly.includes(view.name) && user?.role !== 'admin') return { name: 'dashboard' };
   if ((view.name === 'escalations' || view.name === 'reports') && user?.role === 'contractor') {
     return { name: 'dashboard' };

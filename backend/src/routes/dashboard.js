@@ -78,13 +78,23 @@ router.get('/', async (req, res, next) => {
       officerParams
     );
 
-    const { rows: all } = await pool.query(
-      `SELECT g.*, u.name AS current_officer_name
+    // L-2: select only the columns the aggregates below actually use
+    // (never g.* — descriptions included) and cap the fetch at 5001 rows
+    // so the dashboard cannot load an unbounded table into memory. The
+    // `truncated` flag in the response says whether the cap was hit.
+    const { rows: fetched } = await pool.query(
+      `SELECT g.id, g.number, g.subject, g.status, g.level, g.category,
+              g.breached, g.sla_start_date, g.total_paused_working_days,
+              g.total_paused_working_hours, g.resolved_at, g.submitted_at,
+              u.name AS current_officer_name
          FROM grievances g
          LEFT JOIN users u ON u.id = g.current_officer_id
-        WHERE 1=1 ${fullScope}`,
+        WHERE 1=1 ${fullScope}
+        LIMIT 5001`,
       params
     );
+    const truncated = fetched.length > 5000;
+    const all = truncated ? fetched.slice(0, 5000) : fetched;
 
     const open = all.filter((g) => !['Resolved', 'Closed'].includes(g.status));
     const byLevel = { 1: 0, 2: 0, 3: 0 };
@@ -147,6 +157,7 @@ router.get('/', async (req, res, next) => {
 
     res.json({
       as_of: now.toISOString(),
+      truncated,
       test_clock_note: 'All figures use the server clock (test clock if enabled).',
       filters: { officer_id: officerId, from, to },
       officers,

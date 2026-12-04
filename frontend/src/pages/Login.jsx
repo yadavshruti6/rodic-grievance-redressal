@@ -1,5 +1,7 @@
 import { useEffect, useState } from 'react';
+import { Sun, Moon, ShieldCheck, UserRound, Building2, LogIn, Mail, Lock, HardHat } from 'lucide-react';
 import { api, setToken, roleLabel } from '../api.js';
+import { demoEnabled } from '../demo.js';
 
 /**
  * Demo accounts, verified against backend/src/seed.js (the source of truth).
@@ -11,11 +13,15 @@ import { api, setToken, roleLabel } from '../api.js';
  * real company row in seed.js. The old fallback said just "Rodic" while
  * the contractor button showed the full "Shakti Constructions Pvt Ltd",
  * which looked like a truncated label (fix pass 3, 1 Dec 2026).
- * Shown as the standard list because GET /api/auth/demo-users is
- * intentionally disabled when NODE_ENV is 'production'
- * (backend/src/routes/auth.js) — listing users is not something a
- * production API should do. The API list is still preferred when it
- * answers (local dev); the fallback below is identical either way.
+ *
+ * C-1 demo gating: this list (and the password below) render ONLY when
+ * `demoEnabled()` is true — Vite dev mode or a localhost host. A
+ * production build shows NO demo list, NO demo password and NO demo
+ * hint. The API list is still preferred when it answers (local dev);
+ * the fallback below is identical either way. The backend disables
+ * GET /api/auth/demo-users when NODE_ENV is 'production' (see
+ * backend/src/routes/auth.js) — listing users is not something a
+ * production API should do.
  */
 const FALLBACK_DEMO_ACCOUNTS = [
   { id: 'fallback-admin', name: 'Anita Deshmukh', email: 'admin@rodic.demo', role: 'admin', company: 'Rodic Consultants' },
@@ -33,11 +39,16 @@ export default function Login({ onLogin, theme, onToggleTheme }) {
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
 
+  // C-1: demo UI only in dev / localhost. In production `showDemo` is
+  // false, so no demo list is fetched and nothing demo-related renders.
+  const showDemo = demoEnabled();
+
   useEffect(() => {
+    if (!showDemo) return;
     api('/api/auth/demo-users')
       .then(setDemo)
-      .catch(() => setDemo(null)); // disabled in production — fallback list below still works
-  }, []);
+      .catch(() => setDemo(null)); // disabled in production — fallback list below still works in dev
+  }, [showDemo]);
 
   const submit = async (e) => {
     e.preventDefault();
@@ -62,12 +73,10 @@ export default function Login({ onLogin, theme, onToggleTheme }) {
     setPassword(demo?.password || FALLBACK_DEMO_PASSWORD);
   };
 
-  // Defect 15: the old grouping filtered role === 'officer', but real roles
-  // are officer_l1 / officer_l2 / officer_l3, so officers never matched and
-  // no officer button ever rendered even when the API answered. Group by
-  // role family instead. `demoUsers` falls back to the verified seed list
-  // when the demo-users endpoint is unavailable (production).
-  const demoUsers = demo?.users?.length ? demo.users : FALLBACK_DEMO_ACCOUNTS;
+  // C-1: in production the demo list is empty by construction — the
+  // fallback list is dev-only too, so a production build can never
+  // render a demo account, even if the API answered.
+  const demoUsers = showDemo ? (demo?.users?.length ? demo.users : FALLBACK_DEMO_ACCOUNTS) : [];
   const grouped = ['admin', 'officer', 'contractor'].map((family) => ({
     family,
     label: family === 'admin' ? 'Admin' : family === 'officer' ? 'Officers' : 'Contractors',
@@ -79,17 +88,30 @@ export default function Login({ onLogin, theme, onToggleTheme }) {
       {onToggleTheme && (
         <div className="login-theme">
           <button className="icon-btn" onClick={onToggleTheme} aria-label={theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'} title={theme === 'dark' ? 'Light mode' : 'Dark mode'}>
-            {theme === 'dark' ? '☀' : '☾'}
+            {theme === 'dark' ? <Sun aria-hidden="true" /> : <Moon aria-hidden="true" />}
           </button>
         </div>
       )}
       <div className="card">
-        <h1>RODIC <span className="brand-accent">Consultants</span></h1>
-        <p className="muted" style={{ marginTop: 2 }}>Contractor Grievance Redressal Portal</p>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 12, marginBottom: 4 }}>
+          <span style={{ width: 42, height: 42, borderRadius: 12, background: 'var(--accent)', color: '#fff', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', fontWeight: 800, fontSize: 20, flexShrink: 0 }} aria-hidden="true">R</span>
+          <div>
+            <h1 style={{ margin: 0 }}>RODIC <span className="brand-accent">Consultants</span></h1>
+            <p className="muted" style={{ margin: 0 }}>Contractor Grievance Redressal Portal</p>
+          </div>
+        </div>
         <p className="muted">
           Sign in to raise a grievance, track its SLA, or resolve it as an officer.
-          Demo accounts below use password <code>rodic123</code>.
+          {showDemo && <> Demo accounts below use password <code>rodic123</code>.</>}
         </p>
+
+        <div className="login-context">
+          <HardHat size={16} aria-hidden="true" />
+          <span>Built for infrastructure projects — payment delays, RFI and
+          inspection delays, drawing approvals, land and site hindrances,
+          utility shifting and extension-of-time claims, tracked package by
+          package against working-day SLAs.</span>
+        </div>
 
         {error && <div className="err" role="alert">{error}</div>}
 
@@ -104,19 +126,28 @@ export default function Login({ onLogin, theme, onToggleTheme }) {
             the one-tap override when autofill still guesses wrong. */}
         <form onSubmit={submit} method="post" autoComplete="on">
           <label htmlFor="email">Email</label>
-          <input id="email" name="email" type="email" autoComplete="email" value={email}
-            onChange={(e) => setEmail(e.target.value)} placeholder="you@company.com" required />
+          <div style={{ position: 'relative' }}>
+            <Mail size={15} style={{ position: 'absolute', left: 11, top: 12, color: 'var(--faint)', pointerEvents: 'none' }} aria-hidden="true" />
+            <input id="email" name="email" type="email" autoComplete="email" value={email}
+              onChange={(e) => setEmail(e.target.value)} placeholder="you@company.com" required style={{ paddingLeft: 33 }} />
+          </div>
           <label htmlFor="password">Password</label>
-          <input id="password" name="password" type="password" autoComplete="current-password" value={password}
-            onChange={(e) => setPassword(e.target.value)} placeholder="••••••••" required />
+          <div style={{ position: 'relative' }}>
+            <Lock size={15} style={{ position: 'absolute', left: 11, top: 12, color: 'var(--faint)', pointerEvents: 'none' }} aria-hidden="true" />
+            <input id="password" name="password" type="password" autoComplete="current-password" value={password}
+              onChange={(e) => setPassword(e.target.value)} placeholder="••••••••" required style={{ paddingLeft: 33 }} />
+          </div>
           <div className="btn-row">
-            <button className="btn" type="submit" disabled={busy}>
-              {busy ? 'Signing in…' : 'Sign in'}
+            <button className="btn" type="submit" disabled={busy} style={{ flex: 1, justifyContent: 'center' }}>
+              <LogIn size={15} aria-hidden="true" /> {busy ? 'Signing in…' : 'Sign in'}
             </button>
           </div>
         </form>
 
-        {grouped.length > 0 && (
+        {/* C-1: the whole demo block (heading, password hint, buttons)
+            renders only in dev / localhost. Production shows just the
+            sign-in form above. */}
+        {showDemo && grouped.length > 0 && (
           <>
             <h3 style={{ margin: '22px 0 6px', fontSize: 14 }}>Demo accounts — click to fill in</h3>
             <p className="muted" style={{ margin: '0 0 4px' }}>
@@ -125,12 +156,15 @@ export default function Login({ onLogin, theme, onToggleTheme }) {
             {grouped.map((g) => (
               <div key={g.family}>
                 <p className="muted" style={{ margin: '10px 0 2px' }}>{g.label}</p>
-                {g.users.map((u) => (
-                  <button key={u.id} type="button" className="demo-user" onClick={() => pickDemo(u)}>
-                    <span className="demo-main"><b>{u.name}</b>{' '}·{' '}{roleLabel(u.role)}{' '}·{' '}{u.email}</span>
-                    <span className="muted demo-company">{u.company || 'Rodic Consultants'}</span>
-                  </button>
-                ))}
+                {g.users.map((u) => {
+                  const RoleIcon = u.role === 'admin' ? ShieldCheck : u.role === 'contractor' ? Building2 : UserRound;
+                  return (
+                    <button key={u.id} type="button" className="demo-user" onClick={() => pickDemo(u)}>
+                      <span className="demo-main"><RoleIcon aria-hidden="true" /><span><b>{u.name}</b>{' '}·{' '}{roleLabel(u.role)}{' '}·{' '}{u.email}</span></span>
+                      <span className="muted demo-company">{u.company || 'Rodic Consultants'}</span>
+                    </button>
+                  );
+                })}
               </div>
             ))}
           </>

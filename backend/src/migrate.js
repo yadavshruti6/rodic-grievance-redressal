@@ -27,7 +27,9 @@
  * Safety notes:
  * - Never run destructive SQL here (no DROP TABLE / TRUNCATE). schema.sql
  *   only creates or relaxes; data is never deleted or rewritten except
- *   the one idempotent backfill (in_app notifications marked 'sent').
+ *   the two idempotent backfills: (a) in_app notifications marked 'sent',
+ *   and (b) the legacy-password-hash upgrade below (3 Dec 2026), which
+ *   replaces pre-bcrypt hashes with bcrypt — never with a weaker form.
  * - If the migration fails, the server refuses to start (index.js exits
  *   1) instead of serving a half-migrated schema. Render restarts the
  *   service and the next boot retries — the statements are idempotent,
@@ -40,9 +42,11 @@
  *   old process. Single-instance free tier, so no concurrent-migration
  *   race is possible.
  */
+import { createHash, randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { DEMO_PASSWORD, hashPassword } from './auth.js';
 import { pool } from './db.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -52,6 +56,44 @@ export async function runMigrations(dbPool = pool) {
   const sql = fs.readFileSync(path.join(__dirname, '..', 'schema.sql'), 'utf8');
   await dbPool.query(sql);
   console.log('[migrate] schema applied');
+  await upgradeLegacyPasswordHashes(dbPool);
+}
+
+/**
+ * H-2 (3 Dec 2026): one-time upgrade of any pre-bcrypt (SHA-256) password
+ * hash left in the database, now that verifyPassword() is bcrypt-only.
+ * The published demo password is known, so a legacy hash of 'rodic123'
+ * is re-hashed to bcrypt in place and the account keeps working with no
+ * interruption. Any other legacy hash cannot be verified without the
+ * plaintext, so it is replaced with a random bcrypt hash and the account
+ * is flagged password_reset_required — its owner sets a new password via
+ * POST /api/auth/change-password (which does not require a login).
+ * Idempotent: after the first run no non-bcrypt hash remains, so later
+ * runs touch zero rows.
+ */
+export async function upgradeLegacyPasswordHashes(dbPool = pool) {
+  const { rows } = await dbPool.query(
+    "SELECT id, password_hash FROM users WHERE password_hash NOT LIKE '$2%'"
+  );
+  if (!rows.length) return { upgraded: 0, flagged: 0 };
+  const demoLegacy = createHash('sha256').update(DEMO_PASSWORD).digest('hex');
+  let upgraded = 0;
+  let flagged = 0;
+  for (const u of rows) {
+    if (u.password_hash === demoLegacy) {
+      await dbPool.query('UPDATE users SET password_hash = $1 WHERE id = $2',
+        [await hashPassword(DEMO_PASSWORD), u.id]);
+      upgraded += 1;
+    } else {
+      await dbPool.query(
+        `UPDATE users SET password_hash = $1, password_reset_required = TRUE WHERE id = $2`,
+        [await hashPassword(randomBytes(32).toString('hex')), u.id]
+      );
+      flagged += 1;
+    }
+  }
+  console.log(`[migrate] legacy password hashes: ${upgraded} upgraded to bcrypt, ${flagged} flagged for reset`);
+  return { upgraded, flagged };
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) {

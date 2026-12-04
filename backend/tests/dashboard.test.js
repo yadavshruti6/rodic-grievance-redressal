@@ -137,4 +137,16 @@ describe('dashboard filters', () => {
     const d = await r.json();
     assert.equal(d.totals.total, 1, 'own company only, officer-filtered');
   });
+
+  it('L-2: aggregates select only needed columns and report truncation', async () => {
+    const r = await api('/api/dashboard', json('GET', admin));
+    await expectStatus(r, 200, 'dashboard');
+    const d = await r.json();
+    assert.equal(d.truncated, false, 'two grievances cannot hit the 5000-row cap');
+    assert.equal(d.totals.total, 2);
+    assert.equal(d.totals.open, 2);
+    assert.ok(d.open_by_level);
+    assert.ok(d.ageing_buckets_working_days);
+    assert.ok(Array.isArray(d.breach_rate_per_officer));
+  });
 });

@@ -18,9 +18,14 @@ CREATE TABLE IF NOT EXISTS users (
   id            SERIAL PRIMARY KEY,
   name          TEXT NOT NULL,
   email         TEXT NOT NULL UNIQUE,
-  -- Demo-only credential: sha256 of the password. Real deployments must
-  -- use bcrypt/argon2 and a proper session store.
+  -- bcrypt hash of the password (cost 12). The stored value is never a
+  -- plaintext or SHA-256 hash — see the legacy-hash migration in
+  -- backend/src/migrate.js.
   password_hash TEXT NOT NULL,
+  -- Set by the legacy-hash migration for accounts whose old hash could
+  -- not be upgraded in place; those accounts must change their password
+  -- (POST /api/auth/change-password) before they can log in.
+  password_reset_required BOOLEAN NOT NULL DEFAULT FALSE,
   role          TEXT NOT NULL CHECK (role IN ('contractor','officer_l1','officer_l2','officer_l3','admin')),
   company_id    INTEGER REFERENCES companies(id),
   created_at    TIMESTAMPTZ NOT NULL DEFAULT now()
@@ -70,6 +75,28 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_routing_rules_unique_chain
   ON routing_rules (category, package_id, level1_officer_id, level2_officer_id, level3_officer_id)
   NULLS NOT DISTINCT;
 CREATE INDEX IF NOT EXISTS idx_routing_rules_lookup ON routing_rules(category, package_id, effective_from DESC);
+
+-- Variant D — officer leave table (3 Dec 2026). When variant D is active,
+-- a grievance arriving or escalating while its officer is on leave goes
+-- to the named alternate; the grievance keeps the rostered officer in its
+-- levelN_officer_id snapshot and the alternate in current_officer_id, so
+-- the history shows both names. Overlap is rejected by the admin route
+-- (400), not by the DB — a range-overlap exclusion would need btree_gist.
+-- The alternate must hold the same officer role (enforced by the route);
+-- if the alternate is themselves on leave that day, routing falls back
+-- to the rostered officer (one level only, no chains).
+CREATE TABLE IF NOT EXISTS leave (
+  id           SERIAL PRIMARY KEY,
+  officer_id   INTEGER NOT NULL REFERENCES users(id),
+  alternate_id INTEGER NOT NULL REFERENCES users(id),
+  from_date    DATE NOT NULL,
+  to_date      DATE NOT NULL,
+  created_by   INTEGER REFERENCES users(id),
+  created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+  CHECK (alternate_id <> officer_id),
+  CHECK (from_date <= to_date)
+);
+CREATE INDEX IF NOT EXISTS idx_leave_officer_dates ON leave (officer_id, from_date, to_date);
 
 -- ----------------------------------------------------------- grievances
 CREATE TABLE IF NOT EXISTS grievances (
@@ -197,6 +224,9 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_notifications_breached_once
 -- table). These ALTERs MUST come before the indexes below, which
 -- reference the new columns. Every statement here is safe to re-run
 -- via `npm run migrate`.
+-- Security (3 Dec 2026): flag for accounts whose pre-bcrypt password
+-- hash could not be upgraded in place (see migrate.js).
+ALTER TABLE users ADD COLUMN IF NOT EXISTS password_reset_required BOOLEAN NOT NULL DEFAULT FALSE;
 ALTER TABLE notifications ADD COLUMN IF NOT EXISTS idempotency_key TEXT;
 ALTER TABLE notifications ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'pending';
 ALTER TABLE notifications ADD COLUMN IF NOT EXISTS attempts INTEGER NOT NULL DEFAULT 0;
@@ -280,3 +310,9 @@ CREATE TABLE IF NOT EXISTS settings (
 ALTER TABLE grievances ADD COLUMN IF NOT EXISTS satisfaction_rating SMALLINT CHECK (satisfaction_rating BETWEEN 1 AND 5);
 ALTER TABLE grievances ADD COLUMN IF NOT EXISTS satisfaction_comment TEXT;
 ALTER TABLE grievances ADD COLUMN IF NOT EXISTS satisfaction_rated_at TIMESTAMPTZ;
+
+-- Variant B (working-hours SLA, 3 Dec 2026): paused time is stored in
+-- working hours as well as working days. NUMERIC because a pause can
+-- end mid-hour (e.g. 1.5 h). Only written when variant B is active;
+-- core mode keeps using total_paused_working_days.
+ALTER TABLE grievances ADD COLUMN IF NOT EXISTS total_paused_working_hours NUMERIC NOT NULL DEFAULT 0;

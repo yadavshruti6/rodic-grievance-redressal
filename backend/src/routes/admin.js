@@ -1,6 +1,11 @@
+import crypto from 'node:crypto';
 import express from 'express';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { pool, withTx } from '../db.js';
-import { requireAuth, requireRole, hashPassword } from '../auth.js';
+import { requireAuth, requireRole, hashPassword, validatePassword } from '../auth.js';
+import { sweepOrphanUploads } from '../attachments.js';
+import { isDateString, isIntString } from '../validate.js';
 import { getNow, getTestClock, setTestClock } from '../clock.js';
 import { runEscalationSweep } from '../services/escalation.js';
 import {
@@ -23,7 +28,16 @@ const router = express.Router();
 function requireAdminOrCron(req, res, next) {
   const secret = process.env.CRON_SECRET;
   const header = req.headers.authorization || '';
-  if (secret && header === `Bearer ${secret}`) return next();
+  // L-4: constant-time comparison so the secret cannot be probed by
+  // timing. A non-matching bearer still falls through to the admin
+  // session check below (unchanged behaviour).
+  if (secret) {
+    const expected = Buffer.from(`Bearer ${secret}`);
+    const actual = Buffer.from(header);
+    if (actual.length === expected.length && crypto.timingSafeEqual(actual, expected)) {
+      return next();
+    }
+  }
   return requireAuth(req, res, (err) => {
     if (err) return next(err);
     return requireRole('admin')(req, res, next);
@@ -173,10 +187,20 @@ router.post('/holidays', async (req, res, next) => {
   try {
     const { day, label } = req.body;
     if (!day || !label) return res.status(400).json({ error: 'day and label are required' });
+    // M-7: the day must be a real YYYY-MM-DD date — an unparseable value
+    // used to reach Postgres and surface as a 500.
+    if (!isDateString(day)) {
+      return res.status(400).json({ error: 'day must be a valid YYYY-MM-DD date' });
+    }
     const { rows: [h] } = await pool.query(
       'INSERT INTO holidays (day, label) VALUES ($1, $2) ON CONFLICT (day) DO UPDATE SET label = EXCLUDED.label RETURNING *',
       [day, label]
     );
+    // M-2: holidays change SLA deadlines — audit the change.
+    try {
+      await auditAdmin(pool, req.user.id, 'admin_holiday_created', 'holiday',
+        null, `${h.day} — ${h.label}`);
+    } catch (auditErr) { console.error('[api] holiday audit failed:', auditErr.message); }
     res.status(201).json(h);
   } catch (err) { next(err); }
 });
@@ -184,7 +208,125 @@ router.post('/holidays', async (req, res, next) => {
 router.delete('/holidays/:id', async (req, res, next) => {
   try {
     if (!/^\d+$/.test(req.params.id)) return res.status(404).json({ error: 'Holiday not found' });
+    const { rows: [h] } = await pool.query(
+      'SELECT * FROM holidays WHERE id = $1', [Number(req.params.id)]);
+    if (!h) return res.status(404).json({ error: 'Holiday not found' });
     await pool.query('DELETE FROM holidays WHERE id = $1', [Number(req.params.id)]);
+    try {
+      await auditAdmin(pool, req.user.id, 'admin_holiday_deleted', 'holiday',
+        `${h.day} — ${h.label}`, null);
+    } catch (auditErr) { console.error('[api] holiday audit failed:', auditErr.message); }
+    res.json({ ok: true });
+  } catch (err) { next(err); }
+});
+
+// ------------------------------------------------------------ officer leave (variant D)
+// GET /api/admin/leave — list leave rows with officer + alternate names.
+// POST /api/admin/leave — record leave. Validates: both users exist, both
+// hold officer roles, the alternate holds the SAME officer role as the
+// officer (role compatibility), alternate != officer, from <= to, and no
+// overlapping leave for the same officer (400 on overlap). The rows only
+// affect routing while variant D is active; otherwise they are inert
+// records. Every create/delete is written to the admin audit trail.
+// DELETE /api/admin/leave/:id — remove a leave row.
+router.get('/leave', async (req, res, next) => {
+  try {
+    const { rows } = await pool.query(
+      `SELECT l.*, o.name AS officer_name, a.name AS alternate_name
+         FROM leave l
+         JOIN users o ON o.id = l.officer_id
+         JOIN users a ON a.id = l.alternate_id
+        ORDER BY l.from_date, l.officer_id`
+    );
+    res.json(rows);
+  } catch (err) { next(err); }
+});
+
+const OFFICER_ROLES = ['officer_l1', 'officer_l2', 'officer_l3'];
+const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+router.post('/leave', async (req, res, next) => {
+  try {
+    const { officer_id, alternate_id, from_date, to_date } = req.body;
+    if (!officer_id || !alternate_id || !from_date || !to_date) {
+      return res.status(400).json({ error: 'officer_id, alternate_id, from_date and to_date are required' });
+    }
+    if (!DATE_RE.test(from_date) || !DATE_RE.test(to_date)
+      || Number.isNaN(new Date(from_date).getTime()) || Number.isNaN(new Date(to_date).getTime())) {
+      return res.status(400).json({ error: 'from_date and to_date must be YYYY-MM-DD dates' });
+    }
+    if (from_date > to_date) {
+      return res.status(400).json({ error: 'from_date must be on or before to_date' });
+    }
+    if (Number(officer_id) === Number(alternate_id)) {
+      return res.status(400).json({ error: 'alternate_id must be a different officer than officer_id' });
+    }
+    const { rows: people } = await pool.query(
+      'SELECT id, name, role FROM users WHERE id = ANY($1::int[])',
+      [[officer_id, alternate_id]]
+    );
+    const officer = people.find((u) => u.id === Number(officer_id));
+    const alternate = people.find((u) => u.id === Number(alternate_id));
+    if (!officer || !alternate) {
+      return res.status(400).json({ error: 'officer_id or alternate_id does not exist' });
+    }
+    if (!OFFICER_ROLES.includes(officer.role) || !OFFICER_ROLES.includes(alternate.role)) {
+      return res.status(400).json({ error: 'both officer_id and alternate_id must be officers' });
+    }
+    if (officer.role !== alternate.role) {
+      return res.status(400).json({
+        error: `role mismatch: ${officer.name} is ${officer.role} but the alternate ${alternate.name} is ${alternate.role} — the alternate must hold the same officer role`,
+      });
+    }
+    const { rows: overlap } = await pool.query(
+      `SELECT id FROM leave
+        WHERE officer_id = $1 AND from_date <= $3 AND to_date >= $2`,
+      [officer_id, from_date, to_date]
+    );
+    if (overlap[0]) {
+      return res.status(400).json({
+        error: `${officer.name} already has leave overlapping ${from_date} to ${to_date} (leave #${overlap[0].id})`,
+      });
+    }
+    const row = await withTx(async (client) => {
+      const { rows: [r] } = await client.query(
+        `INSERT INTO leave (officer_id, alternate_id, from_date, to_date, created_by)
+         VALUES ($1, $2, $3, $4, $5) RETURNING *`,
+        [officer_id, alternate_id, from_date, to_date, req.user.id]
+      );
+      await auditAdmin(client, req.user.id, 'admin_leave_created', 'leave',
+        null, `${officer.name} on leave ${from_date} to ${to_date}, alternate ${alternate.name}`);
+      return r;
+    });
+    res.status(201).json({ ...row, officer_name: officer.name, alternate_name: alternate.name });
+  } catch (err) {
+    if (err.code === '23514') {
+      return res.status(400).json({ error: 'invalid leave dates or officer/alternate combination' });
+    }
+    next(err);
+  }
+});
+
+router.delete('/leave/:id', async (req, res, next) => {
+  try {
+    if (!/^\d+$/.test(req.params.id)) return res.status(404).json({ error: 'Leave not found' });
+    const deleted = await withTx(async (client) => {
+      const { rows: [r] } = await client.query(
+        `SELECT l.*, o.name AS officer_name, a.name AS alternate_name
+           FROM leave l
+           JOIN users o ON o.id = l.officer_id
+           JOIN users a ON a.id = l.alternate_id
+          WHERE l.id = $1`,
+        [Number(req.params.id)]
+      );
+      if (!r) return null;
+      await client.query('DELETE FROM leave WHERE id = $1', [Number(req.params.id)]);
+      await auditAdmin(client, req.user.id, 'admin_leave_deleted', 'leave',
+        `${r.officer_name} on leave ${String(r.from_date).slice(0, 10)} to ${String(r.to_date).slice(0, 10)}, alternate ${r.alternate_name}`,
+        null);
+      return r;
+    });
+    if (!deleted) return res.status(404).json({ error: 'Leave not found' });
     res.json({ ok: true });
   } catch (err) { next(err); }
 });
@@ -233,6 +375,12 @@ router.post('/test-clock', async (req, res, next) => {
       return res.status(400).json({ error: 'Invalid ISO timestamp' });
     }
     await setTestClock(pool, !!enabled, value || null);
+    // M-2: the test clock changes what the SLA engine believes the time
+    // is — audit who set it and to what.
+    try {
+      await auditAdmin(pool, req.user.id, 'admin_test_clock_set', 'test_clock',
+        null, `enabled=${!!enabled} value=${value || '—'}`);
+    } catch (auditErr) { console.error('[api] test-clock audit failed:', auditErr.message); }
     res.json(await testClockResponse());
   } catch (err) { next(err); }
 });
@@ -285,6 +433,29 @@ router.post('/outbox/retry', async (req, res, next) => {
       }
       return processOutbox(client, noEmailProviderSender);
     });
+    // M-2: audit the retry pass (counts in new_value).
+    try {
+      await auditAdmin(pool, req.user.id, 'admin_outbox_retry', 'outbox', null,
+        `processed=${result.processed} sent=${result.sent} failed=${result.failed} skipped=${result.skipped}`);
+    } catch (auditErr) { console.error('[api] outbox audit failed:', auditErr.message); }
+    res.json(result);
+  } catch (err) { next(err); }
+});
+
+// ------------------------------------------------------------ upload orphans (M-5)
+// POST /api/admin/uploads/sweep — delete files in backend/uploads that
+// have no `attachments` row and are older than one hour (a younger file
+// may still be mid-upload, its row not yet written). Sample files are
+// never touched. The same sweep also runs hourly inside the api process
+// (see startEscalationScheduler in services/escalation.js).
+const UPLOAD_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', '..', 'uploads');
+router.post('/uploads/sweep', async (req, res, next) => {
+  try {
+    const result = await sweepOrphanUploads(pool, UPLOAD_DIR);
+    try {
+      await auditAdmin(pool, req.user.id, 'admin_upload_sweep', 'uploads', null,
+        `checked=${result.checked} deleted=${result.deleted}`);
+    } catch (auditErr) { console.error('[api] upload sweep audit failed:', auditErr.message); }
     res.json(result);
   } catch (err) { next(err); }
 });
@@ -307,20 +478,36 @@ router.get('/users', async (req, res, next) => {
 });
 
 // Admin manages users (assignment PDF: Admin "manages users, packages,
-// the routing table and the holiday list"). New users get the demo
-// password 'rodic123' unless a password is supplied — demo only, same
-// as every seeded account (see auth.js).
+// the routing table and the holiday list"). H-5: a password is REQUIRED
+// for every new account and must pass the policy in auth.js — the old
+// silent 'rodic123' default is gone, so an admin can never create an
+// account whose password they (and the user) do not know. The frontend
+// Add User form must collect the password (see README security notes).
 router.post('/users', async (req, res, next) => {
   try {
     const { name, email, role, company_id, password } = req.body;
     if (!name || !email || !role) {
       return res.status(400).json({ error: 'name, email and role are required' });
     }
+    if (!password) {
+      return res.status(400).json({ error: 'password is required for a new user' });
+    }
+    const policyError = validatePassword(password);
+    if (policyError) return res.status(400).json({ error: policyError });
     if (!['contractor', 'officer_l1', 'officer_l2', 'officer_l3', 'admin'].includes(role)) {
       return res.status(400).json({ error: `Unknown role: ${role}` });
     }
     if (role === 'contractor' && !company_id) {
       return res.status(400).json({ error: 'contractors need a company_id' });
+    }
+    // M-7: pre-check the company instead of letting the FK violation
+    // surface as a 500.
+    if (company_id) {
+      if (!isIntString(company_id)) {
+        return res.status(400).json({ error: 'company_id must be an integer' });
+      }
+      const { rows: [c] } = await pool.query('SELECT id FROM companies WHERE id = $1', [Number(company_id)]);
+      if (!c) return res.status(400).json({ error: 'Company not found' });
     }
     const u = await withTx(async (client) => {
       const { rows: [row] } = await client.query(
@@ -329,7 +516,7 @@ router.post('/users', async (req, res, next) => {
          RETURNING id, name, email, role, company_id`,
         // Fix pass 7: hashPassword is async (bcrypt) — it must be awaited
         // before the insert, or a Promise object lands in password_hash.
-        [name, email, role, company_id || null, await hashPassword(password || 'rodic123')]
+        [name, email, role, company_id || null, await hashPassword(password)]
       );
       await auditAdmin(client, req.user.id, 'admin_user_created', 'user',
         null, `${row.name} <${row.email}> (${row.role})`);

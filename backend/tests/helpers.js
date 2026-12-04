@@ -16,7 +16,7 @@ export async function resetDb(pool) {
   await pool.query(schema);
   await pool.query(`TRUNCATE notifications, audit_log, escalations, attachments,
     notes, grievances, routing_rules, holidays, sessions, users, packages,
-    companies RESTART IDENTITY CASCADE`);
+    companies, leave RESTART IDENTITY CASCADE`);
   await pool.query("SELECT setval('grievance_seq', 1, false)");
 }
 

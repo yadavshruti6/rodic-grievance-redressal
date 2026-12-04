@@ -5,6 +5,9 @@
  */
 import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 process.env.DATABASE_URL = 'postgres://rodic:rodic@127.0.0.1:5432/rodic_test_api';
 
@@ -15,6 +18,9 @@ const { computeDeadline, istDateKey } = await import('../src/workingDays.js');
 
 const FRI_1700_IST = '2026-12-04T11:30:00.000Z'; // Friday 17:00 IST
 const TUE_1700_IST = '2026-12-08T11:30:00.000Z'; // Tuesday 17:00 IST
+const FRI11_1700_IST = '2026-12-11T11:30:00.000Z'; // Friday 17:00 IST (second pause cycle)
+// Upload dir (backend/uploads) — used by the M-5 no-disk-write test.
+const UPLOAD_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'uploads');
 
 let pool;
 let ids;
@@ -35,8 +41,8 @@ async function expectStatus(r, status, label) {
   }
 }
 
-async function login(email) {
-  const r = await api('/api/auth/login', json('POST', null, { email, password: 'rodic123' }));
+async function login(email, password = 'rodic123') {
+  const r = await api('/api/auth/login', json('POST', null, { email, password }));
   await expectStatus(r, 200, `login ${email}`);
   const data = await r.json();
   return data.token;
@@ -67,6 +73,7 @@ describe('grievance API', () => {
   let contractorToken;
   let officerToken;
   let grievanceId;
+  let company2GrievanceId; // set by the H-7 test; reused by the M-5 test
 
   it('contractor creates a grievance with correct SLA deadlines', async () => {
     contractorToken = await login('contractor@test.demo');
@@ -142,6 +149,37 @@ describe('grievance API', () => {
     );
     await expectStatus(r2, 200, 'GET duplicates (unrelated)');
     assert.equal((await r2.json()).duplicates.length, 0);
+  });
+
+  it('duplicate 30-day boundary: similar subject exactly at the window edge is shown, 1s before is not', async () => {
+    // The test clock is Fri 4 Dec 2026 17:00 IST, so `since` is exactly
+    // 30 days earlier: Wed 4 Nov 2026 17:00 IST. The subjects are
+    // similar but NOT exact, so the exact-match arm (which ignores the
+    // window) cannot rescue the out-of-window row.
+    const atEdge = {
+      number: 'GRV-T-B1', company_id: ids.company, raised_by_id: ids.contractor,
+      package_id: ids.package, category: 'payment_delay',
+      subject: 'Cement bags short delivered at site — reminder',
+      l1: ids.l1, l2: ids.l2, l3: ids.l3,
+      submitted_at: '2026-11-04T11:30:00.000Z', // exactly `since`
+      sla_start_date: '2026-11-04',
+      ack_deadline: '2026-11-06T12:30:00.000Z',
+      resolve_deadline: '2026-11-20T12:30:00.000Z',
+    };
+    const beforeEdge = {
+      ...atEdge, number: 'GRV-T-B2',
+      submitted_at: '2026-11-04T11:29:59.000Z', // 1 second before `since`
+    };
+    await insertGrievance(pool, atEdge);
+    await insertGrievance(pool, beforeEdge);
+    const r = await api(
+      `/api/grievances/duplicates?package_id=${ids.package}&category=payment_delay&subject=${encodeURIComponent('Cement bags short-delivered on site')}`,
+      json('GET', contractorToken)
+    );
+    await expectStatus(r, 200, 'GET duplicates (boundary)');
+    const nums = (await r.json()).duplicates.map((d) => d.number);
+    assert.ok(nums.includes('GRV-T-B1'), 'similar subject exactly at the 30-day edge must be shown');
+    assert.ok(!nums.includes('GRV-T-B2'), 'similar subject 1s before the 30-day edge must be excluded');
   });
 
   it('never shows internal notes or attachments to contractors', async () => {
@@ -224,6 +262,29 @@ describe('grievance API', () => {
     assert.equal(new Date(g.original_resolve_deadline).toISOString(), '2026-12-15T12:30:00.000Z');
   });
 
+  it('pause/resume supports multiple cycles: each cycle shifts the deadline by exactly its paused working days', async () => {
+    // State after the single-cycle test: Under review, clock Tue 8 Dec
+    // 17:00 IST, total_paused_working_days = 2, resolve Thu 17 Dec.
+    const r1 = await api(`/api/grievances/${grievanceId}/status`, json('POST', officerToken, { to: 'Awaiting contractor' }));
+    await expectStatus(r1, 200, 'second pause');
+    // Advance the clock to Friday 11 Dec 17:00 IST: paused Tue 17:00 ->
+    // Fri 17:00 = 3 working days (Wed 9, Thu 10, Fri 11).
+    const admin = await login('admin@test.demo');
+    const r2 = await api('/api/admin/test-clock', json('POST', admin, { enabled: true, value: FRI11_1700_IST }));
+    await expectStatus(r2, 200, 'move test clock to Fri 11 Dec');
+    const r3 = await api(`/api/grievances/${grievanceId}/status`, json('POST', contractorToken, {
+      to: 'Under review', reply: 'Measurement book attached (second round).',
+    }));
+    await expectStatus(r3, 200, 'second contractor reply');
+    const g = await r3.json();
+    assert.equal(g.total_paused_working_days, 5); // 2 + 3
+    // Resolve deadline moved by exactly 3 more working days: Thu 17 Dec
+    // -> Mon 21 Dec (Fri 18, Sat 19, Mon 21; Sun 20 skipped).
+    assert.equal(new Date(g.resolve_deadline).toISOString(), '2026-12-21T12:30:00.000Z');
+    // Original deadline is still preserved.
+    assert.equal(new Date(g.original_resolve_deadline).toISOString(), '2026-12-15T12:30:00.000Z');
+  });
+
   it('test-clock endpoint returns real server time and the effective time (defect 4)', async () => {
     const admin = await login('admin@test.demo');
     const r = await api('/api/admin/test-clock', json('GET', admin));
@@ -236,10 +297,10 @@ describe('grievance API', () => {
     assert.ok(c.server_now, 'test-clock response must include server_now');
     assert.ok(Math.abs(new Date(c.server_now).getTime() - Date.now()) < 120000,
       'server_now should be real time');
-    // The pause test left the clock at Tue 17:00 IST, so the effective
-    // time the SLA engine uses is the test clock, not real time.
+    // The pause tests left the clock at Fri 11 Dec 17:00 IST, so the
+    // effective time the SLA engine uses is the test clock, not real time.
     assert.equal(c.enabled, true);
-    assert.equal(new Date(c.effective_now).toISOString(), TUE_1700_IST);
+    assert.equal(new Date(c.effective_now).toISOString(), FRI11_1700_IST);
     // Reset the clock so later tests see real time.
     const off = await api('/api/admin/test-clock', json('POST', admin, { enabled: false, value: null }));
     await expectStatus(off, 200, 'disable test clock');
@@ -379,6 +440,15 @@ describe('grievance API', () => {
       assert.equal(g.level, 2, 'variant A: over Rs 25 lakh starts at Level 2');
       assert.equal(g.current_officer_id, latest.level2_officer_id);
       assert.equal(g.ack_deadline, null, 'variant A: no L1 ack step at Level 2');
+      // Variant A integration: an L2 start carries the L2 resolve SLA
+      // (5 working days from its own SLA start — the suite's test clock
+      // is disabled by the time this test runs, so the start is real
+      // time, not the Fri 4 Dec fixture clock; derive it from the
+      // response instead of hardcoding a date), NOT L1's 7 days.
+      const expectedResolve = computeDeadline(g.sla_start_date, 5, new Set(['2026-12-07']));
+      assert.equal(new Date(g.resolve_deadline).toISOString(), expectedResolve.toISOString(),
+        'variant A: L2 start gets a 5-working-day resolve deadline');
+      assert.equal(g.original_resolve_deadline, g.resolve_deadline);
       r = await mk('Bill at the Rs 25 lakh threshold (variant A)', 2500000);
       g = await r.json();
       assert.equal(g.level, 1, 'variant A: exactly Rs 25 lakh stays at Level 1');
@@ -425,6 +495,321 @@ describe('grievance API', () => {
     } finally {
       setActiveVariant(null);
     }
+  });
+
+  it('core rules (variant C off): a second dispute reopens normally at the same level', async () => {
+    // Variant C is inactive by default — confirm the core behaviour is
+    // unchanged: a second dispute reopens at the same level with a fresh
+    // resolve window for that level (7 wd at L1), it does NOT jump to L3.
+    const l1 = await login('l1@test.demo');
+    let r = await api('/api/grievances', json('POST', contractorToken, {
+      package_id: ids.package, category: 'payment_delay',
+      subject: 'Second-dispute core-rules probe', description: 'Core reopen probe.',
+      confirm_duplicate: true,
+    }));
+    await expectStatus(r, 201, 'create fresh grievance');
+    const fresh = await r.json();
+    const resolveIt = async (reply) => {
+      const rr = await api(`/api/grievances/${fresh.id}/status`, json('POST', l1, { to: 'Resolved', reply }));
+      await expectStatus(rr, 200, 'resolve');
+    };
+    const disputeIt = async () => {
+      const rr = await api(`/api/grievances/${fresh.id}/status`, json('POST', contractorToken, { to: 'Under review' }));
+      await expectStatus(rr, 200, 'dispute');
+      return rr.json();
+    };
+    r = await api(`/api/grievances/${fresh.id}/status`, json('POST', l1, { to: 'Acknowledged' }));
+    await expectStatus(r, 200, 'acknowledge');
+    await resolveIt('Paid in full.');
+    let g = await disputeIt();
+    assert.equal(g.status, 'Reopened');
+    assert.equal(g.level, 1, 'first dispute reopens at the same level');
+    assert.equal(g.reopened_count, 1);
+    r = await api(`/api/grievances/${fresh.id}/status`, json('POST', l1, { to: 'Under review' }));
+    await expectStatus(r, 200, 'officer resumes');
+    await resolveIt('Paid again.');
+    g = await disputeIt();
+    assert.equal(g.status, 'Reopened', 'second dispute (core) also lands in Reopened');
+    assert.equal(g.level, 1, 'core rules: second dispute stays at Level 1, it does not jump to L3');
+    assert.equal(g.current_officer_id, ids.l1);
+    assert.equal(g.reopened_count, 2);
+    // Fresh 7-working-day resolve window from the reopen date. The
+    // suite's test clock is disabled by the time this test runs, so the
+    // reopen happens at real time — same pattern as the variant C test
+    // above (istDateKey of the wall clock), not the Fri 4 Dec fixture.
+    const expected = computeDeadline(istDateKey(new Date()), 7, new Set(['2026-12-07']));
+    assert.equal(new Date(g.resolve_deadline).toISOString(), expected.toISOString(),
+      'core rules: second dispute gets a fresh 7-working-day window at L1');
+  });
+
+  it('variant B (when active): a grievance created Fri 17:00 carries working-hours deadlines', async () => {
+    const admin = await login('admin@test.demo');
+    const setClock = await api('/api/admin/test-clock', json('POST', admin, { enabled: true, value: FRI_1700_IST }));
+    await expectStatus(setClock, 200, 'set test clock Fri 17:00');
+    setActiveVariant('B');
+    try {
+      const r = await api('/api/grievances', json('POST', contractorToken, {
+        package_id: ids.package, category: 'payment_delay',
+        subject: 'Working-hours SLA probe', description: 'Variant B probe.',
+        confirm_duplicate: true,
+      }));
+      await expectStatus(r, 201, 'create (variant B)');
+      const g = await r.json();
+      assert.equal(g.level, 1);
+      // Ack 17 working hours from Fri 17:00: Fri 1 h + Sat 8.5 h + Tue 7.5 h
+      // = Tue 8 Dec 17:00 IST (Mon 7 Dec is the seeded holiday).
+      assert.equal(new Date(g.ack_deadline).toISOString(), '2026-12-08T11:30:00.000Z',
+        'variant B: ack deadline is 17 working hours out');
+      // Resolve 59.5 working hours from Fri 17:00 = Tue 15 Dec 17:00 IST.
+      assert.equal(new Date(g.resolve_deadline).toISOString(), '2026-12-15T11:30:00.000Z',
+        'variant B: L1 resolve deadline is 59.5 working hours out');
+      assert.equal(g.sla_start_date, '2026-12-04');
+    } finally {
+      setActiveVariant(null);
+      const off = await api('/api/admin/test-clock', json('POST', admin, { enabled: false, value: null }));
+      await expectStatus(off, 200, 'disable test clock');
+    }
+  });
+
+  it('variant B (when active): a pause shifts deadlines by exactly the working hours paused', async () => {
+    const admin = await login('admin@test.demo');
+    const l1 = await login('l1@test.demo');
+    const setClock = await api('/api/admin/test-clock', json('POST', admin, { enabled: true, value: FRI_1700_IST }));
+    await expectStatus(setClock, 200, 'set test clock Fri 17:00');
+    setActiveVariant('B');
+    try {
+      // Create at Fri 17:00 IST (resolve deadline Tue 15 Dec 17:00 IST).
+      let r = await api('/api/grievances', json('POST', contractorToken, {
+        package_id: ids.package, category: 'payment_delay',
+        subject: 'Working-hours pause probe', description: 'Variant B pause probe.',
+        confirm_duplicate: true,
+      }));
+      await expectStatus(r, 201, 'create (variant B pause)');
+      const fresh = await r.json();
+      assert.equal(new Date(fresh.resolve_deadline).toISOString(), '2026-12-15T11:30:00.000Z');
+      // Officer: Submitted -> Acknowledged -> Awaiting contractor (pause starts Fri 17:00).
+      for (const to of ['Acknowledged', 'Awaiting contractor']) {
+        r = await api(`/api/grievances/${fresh.id}/status`, json('POST', l1, { to }));
+        await expectStatus(r, 200, `transition to ${to}`);
+      }
+      // Advance the clock to Tue 8 Dec 09:30 IST — 2 working days later
+      // (Sat working, Mon a holiday). Paused working hours: Fri 1 h + Sat 8.5 h = 9.5 h.
+      const adv = await api('/api/admin/test-clock', json('POST', admin, { enabled: true, value: '2026-12-08T04:00:00.000Z' }));
+      await expectStatus(adv, 200, 'advance test clock to Tue 09:30');
+      r = await api(`/api/grievances/${fresh.id}/status`, json('POST', contractorToken, {
+        to: 'Under review', reply: 'Measurement book attached.',
+      }));
+      await expectStatus(r, 200, 'contractor replies (resume)');
+      const g = await r.json();
+      assert.equal(Number(g.total_paused_working_hours), 9.5);
+      // Resolve deadline moves by exactly 9.5 working hours:
+      // Tue 15 Dec 17:00 -> 18:00 (1 h) -> Wed 16 Dec 09:30 + 8.5 h = 18:00.
+      assert.equal(new Date(g.resolve_deadline).toISOString(), '2026-12-16T12:30:00.000Z',
+        'variant B: deadline moves by exactly the working hours paused');
+      assert.equal(new Date(g.original_resolve_deadline).toISOString(), '2026-12-15T11:30:00.000Z',
+        'variant B: original deadline is preserved');
+    } finally {
+      setActiveVariant(null);
+      const off = await api('/api/admin/test-clock', json('POST', admin, { enabled: false, value: null }));
+      await expectStatus(off, 200, 'disable test clock');
+    }
+  });
+
+  it('variant D admin leave: validates officers, roles, dates and overlaps', async () => {
+    const admin = await login('admin@test.demo');
+    // A second L1 officer to act as alternate.
+    let r = await api('/api/admin/users', json('POST', admin, {
+      name: 'L1 Alternate', email: 'l1alt@test.demo', role: 'officer_l1',
+      password: 'CoverOfficer2026',
+    }));
+    await expectStatus(r, 201, 'create alternate officer');
+    const alt = await r.json();
+
+    // Missing fields.
+    r = await api('/api/admin/leave', json('POST', admin, { officer_id: ids.l1 }));
+    assert.equal(r.status, 400);
+    // Nonexistent officer.
+    r = await api('/api/admin/leave', json('POST', admin, {
+      officer_id: 99999, alternate_id: alt.id, from_date: '2026-12-04', to_date: '2026-12-18',
+    }));
+    assert.equal(r.status, 400);
+    // Alternate is the same officer.
+    r = await api('/api/admin/leave', json('POST', admin, {
+      officer_id: ids.l1, alternate_id: ids.l1, from_date: '2026-12-04', to_date: '2026-12-18',
+    }));
+    assert.equal(r.status, 400);
+    // Alternate is not an officer (the contractor).
+    r = await api('/api/admin/leave', json('POST', admin, {
+      officer_id: ids.l1, alternate_id: ids.contractor, from_date: '2026-12-04', to_date: '2026-12-18',
+    }));
+    assert.equal(r.status, 400);
+    // Role mismatch: an L1 officer with an L2 alternate.
+    r = await api('/api/admin/leave', json('POST', admin, {
+      officer_id: ids.l1, alternate_id: ids.l2, from_date: '2026-12-04', to_date: '2026-12-18',
+    }));
+    assert.equal(r.status, 400);
+    // from_date after to_date.
+    r = await api('/api/admin/leave', json('POST', admin, {
+      officer_id: ids.l1, alternate_id: alt.id, from_date: '2026-12-18', to_date: '2026-12-04',
+    }));
+    assert.equal(r.status, 400);
+    // Bad date format.
+    r = await api('/api/admin/leave', json('POST', admin, {
+      officer_id: ids.l1, alternate_id: alt.id, from_date: '04/12/2026', to_date: '2026-12-18',
+    }));
+    assert.equal(r.status, 400);
+
+    // Valid leave.
+    r = await api('/api/admin/leave', json('POST', admin, {
+      officer_id: ids.l1, alternate_id: alt.id, from_date: '2026-12-04', to_date: '2026-12-18',
+    }));
+    await expectStatus(r, 201, 'record leave');
+    const leave = await r.json();
+    assert.equal(leave.officer_name, 'L1 Officer');
+    assert.equal(leave.alternate_name, 'L1 Alternate');
+    // Overlapping leave for the same officer is refused.
+    r = await api('/api/admin/leave', json('POST', admin, {
+      officer_id: ids.l1, alternate_id: alt.id, from_date: '2026-12-10', to_date: '2026-12-20',
+    }));
+    assert.equal(r.status, 400);
+    // Non-overlapping leave for the same officer is fine.
+    r = await api('/api/admin/leave', json('POST', admin, {
+      officer_id: ids.l1, alternate_id: alt.id, from_date: '2026-12-21', to_date: '2026-12-23',
+    }));
+    await expectStatus(r, 201, 'non-overlapping leave');
+    const leave2 = await r.json();
+    // List shows both; a non-admin cannot manage leave; delete removes them.
+    r = await api('/api/admin/leave', json('GET', admin));
+    const list = await r.json();
+    assert.ok(list.some((x) => x.id === leave.id));
+    assert.ok(list.some((x) => x.id === leave2.id));
+    r = await api('/api/admin/leave', json('POST', contractorToken, {
+      officer_id: ids.l1, alternate_id: alt.id, from_date: '2026-12-04', to_date: '2026-12-18',
+    }));
+    assert.equal(r.status, 403);
+    r = await api(`/api/admin/leave/${leave.id}`, json('DELETE', admin));
+    await expectStatus(r, 200, 'delete leave');
+    r = await api(`/api/admin/leave/${leave2.id}`, json('DELETE', admin));
+    await expectStatus(r, 200, 'delete leave 2');
+    r = await api(`/api/admin/leave/${leave.id}`, json('DELETE', admin));
+    assert.equal(r.status, 404);
+  });
+
+  it('variant D (when active): a grievance arriving while the L1 officer is on leave goes to the alternate', async () => {
+    const admin = await login('admin@test.demo');
+    let r = await api('/api/admin/users', json('POST', admin, {
+      name: 'L1 Cover', email: 'l1cover@test.demo', role: 'officer_l1',
+      password: 'CoverOfficer2026',
+    }));
+    await expectStatus(r, 201, 'create cover officer');
+    const cover = await r.json();
+    const setClock = await api('/api/admin/test-clock', json('POST', admin, { enabled: true, value: FRI_1700_IST }));
+    await expectStatus(setClock, 200, 'set test clock Fri 17:00');
+    let leaveId = null;
+    setActiveVariant('D');
+    try {
+      r = await api('/api/admin/leave', json('POST', admin, {
+        officer_id: ids.l1, alternate_id: cover.id, from_date: '2026-12-04', to_date: '2026-12-18',
+      }));
+      await expectStatus(r, 201, 'record leave');
+      leaveId = (await r.json()).id;
+      r = await api('/api/grievances', json('POST', contractorToken, {
+        package_id: ids.package, category: 'payment_delay',
+        subject: 'Leave cover probe', description: 'Variant D probe.',
+        confirm_duplicate: true,
+      }));
+      await expectStatus(r, 201, 'create (variant D)');
+      const g = await r.json();
+      // Rostered officer stays in the snapshot; the alternate handles it.
+      assert.equal(g.level1_officer_id, ids.l1, 'variant D: rostered L1 stays in the snapshot');
+      assert.equal(g.current_officer_id, cover.id, 'variant D: case goes to the named alternate');
+      // History shows both names.
+      r = await api(`/api/grievances/${g.id}/audit`, json('GET', admin));
+      const auditRows = await r.json();
+      const routeRow = auditRows.find((a) => a.action === 'route_alternate');
+      assert.ok(routeRow, 'variant D: audit records the alternate routing');
+      assert.match(routeRow.old_value, /L1 Officer/);
+      assert.match(routeRow.new_value, /L1 Cover/);
+    } finally {
+      setActiveVariant(null);
+      if (leaveId) await api(`/api/admin/leave/${leaveId}`, json('DELETE', admin));
+      const off = await api('/api/admin/test-clock', json('POST', admin, { enabled: false, value: null }));
+      await expectStatus(off, 200, 'disable test clock');
+    }
+  });
+
+  it('variant D (when active): leave that ended routes to the rostered officer; an unavailable alternate falls back', async () => {
+    const admin = await login('admin@test.demo');
+    let r = await api('/api/admin/users', json('POST', admin, {
+      name: 'L1 Cover B', email: 'l1coverb@test.demo', role: 'officer_l1',
+      password: 'CoverOfficer2026',
+    }));
+    await expectStatus(r, 201, 'create cover B officer');
+    const coverB = await r.json();
+    r = await api('/api/admin/users', json('POST', admin, {
+      name: 'L1 Cover C', email: 'l1coverc@test.demo', role: 'officer_l1',
+      password: 'CoverOfficer2026',
+    }));
+    await expectStatus(r, 201, 'create cover C officer');
+    const coverC = await r.json();
+    const setClock = await api('/api/admin/test-clock', json('POST', admin, { enabled: true, value: FRI_1700_IST }));
+    await expectStatus(setClock, 200, 'set test clock Fri 17:00');
+    const leaveIds = [];
+    setActiveVariant('D');
+    try {
+      // (a) Leave that ENDED before arrival (1-3 Dec); arrival Fri 4 Dec -> rostered.
+      r = await api('/api/admin/leave', json('POST', admin, {
+        officer_id: ids.l1, alternate_id: coverB.id, from_date: '2026-12-01', to_date: '2026-12-03',
+      }));
+      await expectStatus(r, 201, 'record ended leave');
+      leaveIds.push((await r.json()).id);
+      r = await api('/api/grievances', json('POST', contractorToken, {
+        package_id: ids.package, category: 'payment_delay',
+        subject: 'Leave ended probe', description: 'Variant D probe.',
+        confirm_duplicate: true,
+      }));
+      await expectStatus(r, 201, 'create after leave ended');
+      let g = await r.json();
+      assert.equal(g.current_officer_id, ids.l1, 'variant D: ended leave routes to the rostered officer');
+      // (b) Alternate ALSO on leave: L1 -> cover B (Dec 4-18), cover B -> cover C (Dec 4-18).
+      r = await api('/api/admin/leave', json('POST', admin, {
+        officer_id: ids.l1, alternate_id: coverB.id, from_date: '2026-12-04', to_date: '2026-12-18',
+      }));
+      await expectStatus(r, 201, 'record leave for fallback probe');
+      leaveIds.push((await r.json()).id);
+      r = await api('/api/admin/leave', json('POST', admin, {
+        officer_id: coverB.id, alternate_id: coverC.id, from_date: '2026-12-04', to_date: '2026-12-18',
+      }));
+      await expectStatus(r, 201, 'record alternate leave');
+      leaveIds.push((await r.json()).id);
+      r = await api('/api/grievances', json('POST', contractorToken, {
+        package_id: ids.package, category: 'payment_delay',
+        subject: 'Alternate on leave probe', description: 'Variant D probe.',
+        confirm_duplicate: true,
+      }));
+      await expectStatus(r, 201, 'create with alternate on leave');
+      g = await r.json();
+      assert.equal(g.current_officer_id, ids.l1, 'variant D: unavailable alternate falls back to the rostered officer');
+    } finally {
+      setActiveVariant(null);
+      for (const id of leaveIds) await api(`/api/admin/leave/${id}`, json('DELETE', admin));
+      const off = await api('/api/admin/test-clock', json('POST', admin, { enabled: false, value: null }));
+      await expectStatus(off, 200, 'disable test clock');
+    }
+  });
+
+  it('security headers are present, unknown paths 404 as JSON, and CORS rejects other origins', async () => {
+    const r = await api('/api/health');
+    assert.equal(r.headers.get('x-frame-options'), 'DENY');
+    assert.equal(r.headers.get('x-content-type-options'), 'nosniff');
+    assert.match(r.headers.get('content-security-policy') || '', /default-src 'self'/);
+    const nf = await api('/api/no-such-route');
+    assert.equal(nf.status, 404);
+    assert.deepEqual(await nf.json(), { error: 'Not found' });
+    const evil = await fetch(`http://127.0.0.1:${port}/api/health`, { headers: { Origin: 'https://evil.example' } });
+    assert.equal(evil.headers.get('access-control-allow-origin'), null);
+    const ok = await fetch(`http://127.0.0.1:${port}/api/health`, { headers: { Origin: 'http://localhost:5173' } });
+    assert.equal(ok.headers.get('access-control-allow-origin'), 'http://localhost:5173');
   });
 
   it('exports the grievance register as Excel with public fields only', async () => {
@@ -599,27 +984,45 @@ describe('grievance API', () => {
     // Users: create, duplicate email, bad role, contractor without company.
     let r = await api('/api/admin/users', json('POST', admin, {
       name: 'Outsider Officer', email: 'outsider@test.demo', role: 'officer_l1',
+      password: 'CoverOfficer2026',
     }));
     await expectStatus(r, 201, 'admin adds a user');
     const outsider = await r.json();
     assert.equal(outsider.email, 'outsider@test.demo');
     r = await api('/api/admin/users', json('POST', admin, {
       name: 'Dupe', email: 'outsider@test.demo', role: 'officer_l1',
+      password: 'CoverOfficer2026',
     }));
     assert.equal(r.status, 409);
     r = await api('/api/admin/users', json('POST', admin, {
       name: 'Bad', email: 'bad@test.demo', role: 'superuser',
+      password: 'CoverOfficer2026',
     }));
     assert.equal(r.status, 400);
     r = await api('/api/admin/users', json('POST', admin, {
       name: 'NoCo', email: 'noco@test.demo', role: 'contractor',
+      password: 'CoverOfficer2026',
     }));
     assert.equal(r.status, 400);
     // A non-admin cannot add users.
     r = await api('/api/admin/users', json('POST', contractorToken, {
       name: 'Nope', email: 'nope@test.demo', role: 'officer_l1',
+      password: 'CoverOfficer2026',
     }));
     assert.equal(r.status, 403);
+    // H-5: a password is required and must pass the policy.
+    r = await api('/api/admin/users', json('POST', admin, {
+      name: 'NoPass', email: 'nopass@test.demo', role: 'officer_l1',
+    }));
+    assert.equal(r.status, 400);
+    r = await api('/api/admin/users', json('POST', admin, {
+      name: 'WeakPass', email: 'weakpass@test.demo', role: 'officer_l1', password: 'short',
+    }));
+    assert.equal(r.status, 400);
+    r = await api('/api/admin/users', json('POST', admin, {
+      name: 'DemoPass', email: 'demopass@test.demo', role: 'officer_l1', password: 'rodic123',
+    }));
+    assert.equal(r.status, 400);
     // Packages: create + duplicate code.
     r = await api('/api/admin/packages', json('POST', admin, { code: 'PKG-T2', name: 'Second Test Package' }));
     await expectStatus(r, 201, 'admin adds a package');
@@ -627,7 +1030,7 @@ describe('grievance API', () => {
     assert.equal(r.status, 409);
     // The new officer is not assigned to any grievance: notes 403 on a
     // fresh grievance whose Level 1 officer is L1.
-    const outsiderToken = await login('outsider@test.demo');
+    const outsiderToken = await login('outsider@test.demo', 'CoverOfficer2026');
     let fr = await api('/api/grievances', json('POST', contractorToken, {
       package_id: ids.package,
       category: 'payment_delay',
@@ -849,6 +1252,7 @@ describe('grievance API', () => {
     const admin = await login('admin@test.demo');
     const u = await api('/api/admin/users', json('POST', admin, {
       name: 'Audit User', email: 'audit-user@test.demo', role: 'officer_l1',
+      password: 'CoverOfficer2026',
     }));
     await expectStatus(u, 201, 'create audit user');
     const p = await api('/api/admin/packages', json('POST', admin, { code: 'PKG-AUDIT', name: 'Audit Package' }));
@@ -876,5 +1280,272 @@ describe('grievance API', () => {
 
     const forbidden = await api('/api/admin/audit', json('GET', contractorToken));
     assert.equal(forbidden.status, 403, 'contractors must not read the admin audit');
+  });
+
+  it('M-3: list search escapes LIKE wildcards (a % search matches nothing)', async () => {
+    // A grievance with a distinctive subject to prove normal search works.
+    const r = await api('/api/grievances', json('POST', contractorToken, {
+      package_id: ids.package, category: 'payment_delay',
+      subject: 'ZebraSearchTerm unique subject for wildcard probe',
+      description: 'Wildcard probe.',
+    }));
+    await expectStatus(r, 201, 'create wildcard probe grievance');
+    const list = async (q) =>
+      (await api(`/api/grievances?q=${encodeURIComponent(q)}`, json('GET', contractorToken))).json();
+    const pct = await list('%');
+    assert.ok(Array.isArray(pct));
+    assert.equal(pct.length, 0, 'a % search must not match every grievance');
+    const under = await list('_');
+    assert.equal(under.length, 0, 'a _ search must not match every grievance');
+    const found = await list('ZebraSearchTerm');
+    assert.ok(found.some((g) => g.subject.includes('ZebraSearchTerm')), 'a plain substring search still works');
+  });
+
+  it('H-7: duplicates endpoint is scoped — an officer may only probe companies they serve', async () => {
+    const admin = await login('admin@test.demo');
+    // A second company + a cover officer who serves it (not ids.l1).
+    const { rows: [company2] } = await pool.query(
+      "INSERT INTO companies (name) VALUES ('Second Company') RETURNING id");
+    const cr = await api('/api/admin/users', json('POST', admin, {
+      name: 'Cover L1', email: 'coverl1@test.demo', role: 'officer_l1',
+      password: 'CoverOfficer2026',
+    }));
+    await expectStatus(cr, 201, 'create cover officer');
+    const cover = await cr.json();
+    await insertGrievance(pool, {
+      number: 'GRV-T-9001', company_id: company2.id, raised_by_id: ids.contractor,
+      package_id: ids.package, category: 'payment_delay',
+      subject: 'Zebra duplicate probe company two', l1: cover.id, l2: ids.l2, l3: ids.l3,
+      status: 'Submitted',
+      submitted_at: '2026-12-04T11:30:00.000Z', sla_start_date: '2026-12-04',
+      resolve_deadline: '2026-12-15T12:30:00.000Z',
+    }).then((g) => { company2GrievanceId = g.id; });
+    const q = (token, params) => api(`/api/grievances/duplicates?${params}`, json('GET', token));
+    const probe = 'package_id=' + ids.package + '&company_id=' + company2.id + '&category=payment_delay&subject=' + encodeURIComponent('Zebra duplicate probe company two');
+    // ids.l1 serves company 1 only — probing company 2 is forbidden.
+    let r = await q(officerToken, probe);
+    assert.equal(r.status, 403, 'an unassigned officer must not probe another company');
+    // The cover officer serves company 2 — allowed, and finds the match.
+    const coverToken = await login('coverl1@test.demo', 'CoverOfficer2026');
+    r = await q(coverToken, probe);
+    await expectStatus(r, 200, 'assigned officer may probe their company');
+    assert.equal((await r.json()).duplicates.length, 1);
+    // Admins may probe any company.
+    r = await q(admin, probe);
+    await expectStatus(r, 200, 'admin may probe any company');
+    assert.equal((await r.json()).duplicates.length, 1);
+    // A contractor is pinned to their own company: naming company 2 finds
+    // nothing, because the probe runs against company 1.
+    r = await q(contractorToken, probe);
+    await expectStatus(r, 200, 'contractor probe is pinned to their own company');
+    assert.equal((await r.json()).duplicates.length, 0);
+  });
+
+  it('M-6: an oversized attachment is a 413, not a 500', async () => {
+    const form = new FormData();
+    form.append('file', new Blob([Buffer.alloc(26 * 1024 * 1024)], { type: 'application/pdf' }), 'huge.pdf');
+    const r = await fetch(`http://127.0.0.1:${port}/api/grievances/${grievanceId}/attachments`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${officerToken}` },
+      body: form,
+    });
+    assert.equal(r.status, 413, 'a 26 MB file must be rejected with 413');
+    assert.match((await r.json()).error, /too large/i);
+  });
+
+  it('M-2: login, export, download, holiday, test-clock and outbox-retry are audited', async () => {
+    const admin = await login('admin@test.demo');
+    const auditCount = async (action) => {
+      const { rows } = await pool.query('SELECT COUNT(*)::int AS n FROM audit_log WHERE action = $1', [action]);
+      return rows[0].n;
+    };
+    // Login (the before() hook + every login() call already wrote rows).
+    assert.ok((await auditCount('login')) >= 1, 'logins must be audited');
+    // Export.
+    const beforeExport = await auditCount('export');
+    const ex = await api('/api/grievances/export.xlsx', json('GET', admin));
+    assert.equal(ex.status, 200);
+    await ex.arrayBuffer();
+    assert.equal(await auditCount('export'), beforeExport + 1, 'an export must be audited');
+    // Download (upload a file, then download it).
+    const form = new FormData();
+    form.append('file', new Blob(['download audit probe'], { type: 'text/plain' }), 'dl-audit.txt');
+    const up = await fetch(`http://127.0.0.1:${port}/api/grievances/${grievanceId}/attachments`, {
+      method: 'POST', headers: { Authorization: `Bearer ${officerToken}` }, body: form,
+    });
+    await expectStatus(up, 201, 'upload for download audit');
+    const att = await up.json();
+    const beforeDl = await auditCount('attachment_downloaded');
+    const dl = await api(`/api/grievances/attachments/${att.id}/download`, json('GET', officerToken));
+    assert.equal(dl.status, 200);
+    await dl.arrayBuffer();
+    assert.equal(await auditCount('attachment_downloaded'), beforeDl + 1, 'a download must be audited');
+    // Holiday create + delete (a far-future date, so no SLA test is affected).
+    const beforeHol = await auditCount('admin_holiday_created');
+    const hol = await api('/api/admin/holidays', json('POST', admin, { day: '2027-06-15', label: 'Audit probe holiday' }));
+    await expectStatus(hol, 201, 'create holiday');
+    const h = await hol.json();
+    assert.equal(await auditCount('admin_holiday_created'), beforeHol + 1, 'holiday creation must be audited');
+    const beforeDel = await auditCount('admin_holiday_deleted');
+    const del = await api(`/api/admin/holidays/${h.id}`, json('DELETE', admin));
+    await expectStatus(del, 200, 'delete holiday');
+    assert.equal(await auditCount('admin_holiday_deleted'), beforeDel + 1, 'holiday deletion must be audited');
+    assert.equal((await api('/api/admin/holidays/99999', json('DELETE', admin))).status, 404,
+      'deleting a missing holiday is a 404');
+    // Test-clock set (then restore the Fri 17:00 clock the suite relies on).
+    const tc = await api('/api/admin/test-clock', json('POST', admin, { enabled: true, value: FRI_1700_IST }));
+    await expectStatus(tc, 200, 'set test clock');
+    assert.ok((await auditCount('admin_test_clock_set')) >= 1, 'test-clock changes must be audited');
+    // Outbox retry.
+    const beforeRetry = await auditCount('admin_outbox_retry');
+    const retry = await api('/api/admin/outbox/retry', json('POST', admin, {}));
+    await expectStatus(retry, 200, 'outbox retry');
+    assert.equal(await auditCount('admin_outbox_retry'), beforeRetry + 1, 'an outbox retry must be audited');
+  });
+
+  it('M-4: attachments are checked by extension, MIME and magic bytes', async () => {
+    // A fresh grievance so the quota test below starts from zero.
+    const cr = await api('/api/grievances', json('POST', contractorToken, {
+      package_id: ids.package, category: 'payment_delay',
+      subject: 'Attachment validation probe', description: 'M-4 probe.',
+      confirm_duplicate: true,
+    }));
+    await expectStatus(cr, 201, 'create M-4 probe grievance');
+    const gid = (await cr.json()).id;
+    const upload = (token, filename, type, bytes) => {
+      const form = new FormData();
+      form.append('file', new Blob([bytes], { type }), filename);
+      return fetch(`http://127.0.0.1:${port}/api/grievances/${gid}/attachments`, {
+        method: 'POST', headers: { Authorization: `Bearer ${token}` }, body: form,
+      });
+    };
+    const pdfBytes = new Uint8Array([0x25, 0x50, 0x44, 0x46, 0x2d, 0x31, 0x2e, 0x34, 0x0a]); // %PDF-1.4
+    const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00]);
+    const jpegBytes = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00]);
+    const htmlBytes = new TextEncoder().encode('<html><body>not a pdf</body></html>');
+    // A real PDF passes.
+    let r = await upload(officerToken, 'real.pdf', 'application/pdf', pdfBytes);
+    await expectStatus(r, 201, 'a real PDF must be accepted');
+    // A .pdf whose bytes are HTML is rejected (magic mismatch).
+    r = await upload(officerToken, 'fake.pdf', 'application/pdf', htmlBytes);
+    assert.equal(r.status, 400, 'HTML bytes in a .pdf must be rejected');
+    // An .html file is rejected by the fileFilter before it reaches disk.
+    r = await upload(officerToken, 'page.html', 'text/html', htmlBytes);
+    assert.equal(r.status, 400, 'an .html file must be rejected');
+    // An executable is rejected.
+    r = await upload(officerToken, 'tool.exe', 'application/x-msdownload',
+      new Uint8Array([0x4d, 0x5a, 0x90, 0x00]));
+    assert.equal(r.status, 400, 'an .exe must be rejected');
+    // A .png holding JPEG bytes is rejected.
+    r = await upload(officerToken, 'fake.png', 'image/png', jpegBytes);
+    assert.equal(r.status, 400, 'JPEG bytes in a .png must be rejected');
+    // A real PNG passes.
+    r = await upload(officerToken, 'real.png', 'image/png', pngBytes);
+    await expectStatus(r, 201, 'a real PNG must be accepted');
+    // Plain text passes; text that is really markup does not.
+    r = await upload(officerToken, 'notes.txt', 'text/plain', new TextEncoder().encode('plain text content'));
+    await expectStatus(r, 201, 'plain text must be accepted');
+    r = await upload(officerToken, 'markup.txt', 'text/plain', htmlBytes);
+    assert.equal(r.status, 400, 'markup disguised as .txt must be rejected');
+  });
+
+  it('M-5: an unauthorized upload never reaches disk, and the quota is enforced', async () => {
+    // Unauthorized: the company-1 contractor uploads to the company-2
+    // grievance (created by the H-7 test). The pre-auth middleware must
+    // refuse it before multer writes anything.
+    const before = new Set(fs.readdirSync(UPLOAD_DIR));
+    const form = new FormData();
+    form.append('file', new Blob(['sneaky'], { type: 'text/plain' }), 'sneaky.txt');
+    const denied = await fetch(`http://127.0.0.1:${port}/api/grievances/${company2GrievanceId}/attachments`, {
+      method: 'POST', headers: { Authorization: `Bearer ${contractorToken}` }, body: form,
+    });
+    assert.equal(denied.status, 403, 'an unauthorized upload must be refused');
+    const after = new Set(fs.readdirSync(UPLOAD_DIR));
+    assert.deepEqual([...after].sort(), [...before].sort(), 'no file may land on disk for a refused upload');
+    // Quota: a fresh grievance accepts 10 files, the 11th is refused.
+    const cr = await api('/api/grievances', json('POST', contractorToken, {
+      package_id: ids.package, category: 'payment_delay',
+      subject: 'Quota probe grievance', description: 'M-5 probe.',
+      confirm_duplicate: true,
+    }));
+    await expectStatus(cr, 201, 'create quota probe grievance');
+    const gid = (await cr.json()).id;
+    const upload = (n) => {
+      const f = new FormData();
+      f.append('file', new Blob([`quota file ${n}`], { type: 'text/plain' }), `quota-${n}.txt`);
+      return fetch(`http://127.0.0.1:${port}/api/grievances/${gid}/attachments`, {
+        method: 'POST', headers: { Authorization: `Bearer ${officerToken}` }, body: f,
+      });
+    };
+    for (let n = 1; n <= 10; n++) {
+      await expectStatus(await upload(n), 201, `quota file ${n} must be accepted`);
+    }
+    const over = await upload(11);
+    assert.equal(over.status, 400, 'the 11th attachment must be refused');
+    assert.match((await over.json()).error, /At most 10 attachments/);
+    // Orphan sweep: an old file with no row is deleted; a fresh one is kept.
+    const orphanOld = path.join(UPLOAD_DIR, 'orphan-old-probe.txt');
+    const orphanFresh = path.join(UPLOAD_DIR, 'orphan-fresh-probe.txt');
+    fs.writeFileSync(orphanOld, 'old orphan');
+    fs.writeFileSync(orphanFresh, 'fresh orphan');
+    fs.utimesSync(orphanOld, new Date(Date.now() - 2 * 60 * 60 * 1000), new Date(Date.now() - 2 * 60 * 60 * 1000));
+    const admin = await login('admin@test.demo');
+    const sweep = await api('/api/admin/uploads/sweep', json('POST', admin, {}));
+    await expectStatus(sweep, 200, 'orphan sweep');
+    const result = await sweep.json();
+    assert.ok(result.deleted >= 1, 'the sweep must delete at least the old orphan');
+    assert.equal(fs.existsSync(orphanOld), false, 'an old orphan must be deleted');
+    assert.equal(fs.existsSync(orphanFresh), true, 'a fresh orphan must be kept (it may be mid-upload)');
+    fs.unlinkSync(orphanFresh);
+  });
+
+  it('M-7: bad input is a 400, not a 500', async () => {
+    // Create: non-integer package_id / link_to, over-long subject.
+    let r = await api('/api/grievances', json('POST', contractorToken, {
+      package_id: 'abc', category: 'payment_delay', subject: 'x', description: 'y',
+    }));
+    assert.equal(r.status, 400, 'a non-integer package_id must be a 400');
+    r = await api('/api/grievances', json('POST', contractorToken, {
+      package_id: ids.package, category: 'payment_delay', subject: 'x', description: 'y', link_to: 'abc',
+    }));
+    assert.equal(r.status, 400, 'a non-integer link_to must be a 400');
+    r = await api('/api/grievances', json('POST', contractorToken, {
+      package_id: ids.package, category: 'payment_delay', subject: 's'.repeat(501), description: 'y',
+    }));
+    assert.equal(r.status, 400, 'an over-long subject must be a 400');
+    // Notes: over-long / non-string body.
+    r = await api(`/api/grievances/${grievanceId}/notes`, json('POST', officerToken, { body: 'n'.repeat(10001) }));
+    assert.equal(r.status, 400, 'an over-long note must be a 400');
+    r = await api(`/api/grievances/${grievanceId}/notes`, json('POST', officerToken, { body: 123 }));
+    assert.equal(r.status, 400, 'a non-string note body must be a 400');
+    // Status: over-long reason (checked before the transition rules).
+    r = await api(`/api/grievances/${grievanceId}/status`, json('POST', officerToken, { to: 'Resolved', reason: 'r'.repeat(5001) }));
+    assert.equal(r.status, 400, 'an over-long reason must be a 400');
+    // Holidays: bad date formats are 400.
+    const admin = await login('admin@test.demo');
+    r = await api('/api/admin/holidays', json('POST', admin, { day: '04/12/2026', label: 'bad format' }));
+    assert.equal(r.status, 400, 'a DD/MM/YYYY holiday must be a 400');
+    r = await api('/api/admin/holidays', json('POST', admin, { day: '2026-13-40', label: 'impossible date' }));
+    assert.equal(r.status, 400, 'an impossible holiday date must be a 400');
+    // Users: a nonexistent company_id is a 400 (was a 500 FK violation).
+    r = await api('/api/admin/users', json('POST', admin, {
+      name: 'Ghost', email: 'ghost@test.demo', role: 'contractor', company_id: 99999,
+      password: 'CoverOfficer2026',
+    }));
+    assert.equal(r.status, 400, 'a nonexistent company_id must be a 400');
+    // Login: missing / non-string credentials are 400.
+    r = await api('/api/auth/login', json('POST', null, { email: 'admin@test.demo' }));
+    assert.equal(r.status, 400, 'a missing password must be a 400');
+    r = await api('/api/auth/login', json('POST', null, { email: 'admin@test.demo', password: 123 }));
+    assert.equal(r.status, 400, 'a non-string password must be a 400');
+  });
+
+  it('L-7: an over-long filename is refused at upload', async () => {
+    const form = new FormData();
+    form.append('file', new Blob(['long name'], { type: 'text/plain' }), 'a'.repeat(300) + '.txt');
+    const r = await fetch(`http://127.0.0.1:${port}/api/grievances/${grievanceId}/attachments`, {
+      method: 'POST', headers: { Authorization: `Bearer ${officerToken}` }, body: form,
+    });
+    assert.equal(r.status, 400, 'a 300-character filename must be refused');
   });
 });

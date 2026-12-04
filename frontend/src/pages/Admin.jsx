@@ -1,6 +1,9 @@
 import { useEffect, useState, useCallback } from 'react';
-import { api, fetchAdminAudit, deleteAdminPackage, deleteAdminHoliday, getLastServerTime, fmtDate, fmtDay, CATEGORIES, roleLabel } from '../api.js';
-import { Spinner, EmptyState } from '../components.jsx';
+import { Sun, Moon, Map, Mail, ScrollText, Eye, EyeOff, KeyRound, ShieldCheck, UserRound, Building2, Info, CalendarDays } from 'lucide-react';
+import { api, fetchAdminAudit, deleteAdminPackage, deleteAdminHoliday, getLastServerTime, fmtDate, fmtDay, fmtValue, CATEGORIES, roleLabel } from '../api.js';
+import { demoEnabled } from '../demo.js';
+import { readStoredTheme, writeStoredTheme } from '../theme.js';
+import { Spinner, EmptyState, RoutingMatrix, WorkingDayCalendar, ActivityTimeline, workingDayStrip } from '../components.jsx';
 
 /** Format a Date as a `datetime-local` value in IST (for the test-clock input). */
 function toDateTimeLocalIST(d) {
@@ -13,6 +16,36 @@ function toDateTimeLocalIST(d) {
   return `${get('year')}-${get('month')}-${get('day')}T${get('hour')}:${get('minute')}`;
 }
 
+/**
+ * Generate a password that satisfies the server policy (POST
+ * /api/admin/users, backend change Dec 2026): at least 12 characters,
+ * at least one letter and one digit, never the demo password.
+ * 16 unambiguous characters from crypto randomness; the first two slots
+ * are forced to one letter + one digit so the policy always holds.
+ * Nothing is prefilled or hardcoded — the admin can regenerate or type
+ * their own, and the value is only ever sent to the server in the POST.
+ */
+function generatePassword() {
+  const letters = 'abcdefghjkmnpqrstuvwxyzABCDEFGHJKMNPQRSTUVWXYZ';
+  const digits = '23456789';
+  const all = letters + digits;
+  const buf = new Uint32Array(16);
+  crypto.getRandomValues(buf);
+  const chars = Array.from(buf, (n) => all[n % all.length]);
+  chars[0] = letters[buf[0] % letters.length];
+  chars[1] = digits[buf[1] % digits.length];
+  return chars.join('');
+}
+
+/** Mirror of the server password policy, for a fast client-side check
+ * before the round trip. The server's own 400 message is still surfaced
+ * verbatim when it rejects (see addUser's catch). */
+function passwordPolicyError(pw) {
+  if (!pw || pw.length < 12) return 'Password must be at least 12 characters long.';
+  if (!/[A-Za-z]/.test(pw) || !/[0-9]/.test(pw)) return 'Password must contain at least one letter and one digit.';
+  if (pw === 'rodic123') return 'Password cannot be the demo password.';
+  return '';
+}
 /** Parse a pasted date string into YYYY-MM-DD (defect 16). Accepts ISO
  * (2026-12-25), Indian DD/MM/YYYY and DD-MM-YYYY, and unambiguous
  * MM/DD/YYYY (first part ≤ 12 while the second is > 12). Returns '' if
@@ -63,10 +96,16 @@ export default function Admin({ initialTab = 'routing', title, subtitle, visible
   // Fix pass 7: the admin config audit trail (users/packages/routing
   // changes) — read-only list, newest first.
   const [adminAudit, setAdminAudit] = useState([]);
+  // Variant D (officer leave, backend commit c53a987): leave rows with
+  // a named alternate officer. Configuration only — variant D is
+  // INACTIVE by default, so rows do not change routing until activated.
+  const [leaveRows, setLeaveRows] = useState([]);
+  const [leaveForm, setLeaveForm] = useState({ officer_id: '', alternate_id: '', from_date: '', to_date: '' });
 
   const [ruleForm, setRuleForm] = useState({ category: '', package_id: '', level1_officer_id: '', level2_officer_id: '', level3_officer_id: '' });
   const [holForm, setHolForm] = useState({ day: '', label: '' });
-  const [userForm, setUserForm] = useState({ name: '', email: '', role: '', company_id: '' });
+  const [userForm, setUserForm] = useState({ name: '', email: '', role: '', company_id: '', password: '' });
+  const [showPw, setShowPw] = useState(false);
   const [pkgForm, setPkgForm] = useState({ code: '', name: '' });
   const [clockForm, setClockForm] = useState({ enabled: false, value: '' });
   const [busy, setBusy] = useState(false);
@@ -87,6 +126,15 @@ export default function Admin({ initialTab = 'routing', title, subtitle, visible
   // its JSON body; the header is only a fallback for an older backend.
   const [serverTime, setServerTime] = useState(null);
   const [effectiveNow, setEffectiveNow] = useState(null);
+  // Settings tab: the theme preference lives in localStorage (theme.js)
+  // and applies to the whole app immediately — the same toggle as the
+  // top navigation, so the two can never disagree.
+  const [themePref, setThemePref] = useState(() => readStoredTheme());
+  const applyThemePref = (t) => {
+    setThemePref(t);
+    writeStoredTheme(t);
+    document.documentElement.setAttribute('data-theme', t);
+  };
 
   const applyClockResponse = useCallback((c) => {
     setClock(c);
@@ -108,7 +156,7 @@ export default function Admin({ initialTab = 'routing', title, subtitle, visible
     setLoading(true);
     setError('');
     try {
-      const [r, h, u, p, c, o, co, au] = await Promise.all([
+      const [r, h, u, p, c, o, co, au, lv] = await Promise.all([
         api('/api/admin/routing'),
         api('/api/admin/holidays'),
         api('/api/admin/users'),
@@ -117,8 +165,10 @@ export default function Admin({ initialTab = 'routing', title, subtitle, visible
         api('/api/admin/outbox'),
         api('/api/admin/companies'),
         fetchAdminAudit(),
+        api('/api/admin/leave'),
       ]);
       setRules(r); setHolidays(h); setUsers(u); setPackages(p); setCompanies(co);
+      setLeaveRows(lv);
       applyClockResponse(c);
       setOutbox(o);
       setAdminAudit(au);
@@ -195,13 +245,65 @@ export default function Admin({ initialTab = 'routing', title, subtitle, visible
     setPendingDelete({ kind: 'holiday', id, label: h ? `${h.label} (${h.day})` : `holiday ${id}` });
   };
 
+  // Variant D (officer leave): record leave with a named alternate.
+  // Client-side checks mirror the server 400s (alternate ≠ officer,
+  // same role, from ≤ to); the server's own message is still surfaced
+  // verbatim when it rejects (overlap, missing officer, role mismatch).
+  const addLeave = async (e) => {
+    e.preventDefault();
+    setError(''); setNotice('');
+    const officer = allOfficers.find((u) => String(u.id) === String(leaveForm.officer_id));
+    const alternate = allOfficers.find((u) => String(u.id) === String(leaveForm.alternate_id));
+    if (!officer || !alternate) { setError('Choose an officer and an alternate officer.'); return; }
+    if (officer.id === alternate.id) { setError('alternate_id must be a different officer than officer_id'); return; }
+    if (officer.role !== alternate.role) {
+      setError(`role mismatch: ${officer.name} is ${officer.role} but the alternate ${alternate.name} is ${alternate.role} — the alternate must hold the same officer role`);
+      return;
+    }
+    if (leaveForm.from_date && leaveForm.to_date && leaveForm.from_date > leaveForm.to_date) {
+      setError('from_date must be on or before to_date');
+      return;
+    }
+    setBusy(true);
+    try {
+      const created = await api('/api/admin/leave', {
+        method: 'POST',
+        body: {
+          officer_id: Number(leaveForm.officer_id),
+          alternate_id: Number(leaveForm.alternate_id),
+          from_date: leaveForm.from_date,
+          to_date: leaveForm.to_date,
+        },
+      });
+      setLeaveRows((prev) => [...prev, created].sort((a, b) => String(a.from_date).localeCompare(String(b.from_date))));
+      setLeaveForm({ officer_id: '', alternate_id: '', from_date: '', to_date: '' });
+      setNotice(`Leave recorded: ${created.officer_name} on leave ${fmtDay(created.from_date)} to ${fmtDay(created.to_date)}, alternate ${created.alternate_name}. Variant D is inactive by default — this only records the configuration.`);
+      await refreshAudit();
+    } catch (err) { setError(err.message); } finally { setBusy(false); }
+  };
+
+  const deleteLeave = (id) => {
+    const l = leaveRows.find((x) => x.id === id);
+    setPendingDelete({
+      kind: 'leave', id,
+      label: l ? `${l.officer_name} on leave ${String(l.from_date).slice(0, 10)} to ${String(l.to_date).slice(0, 10)}` : `leave ${id}`,
+    });
+  };
+
   // Fix pass 6: the Admin screen could only READ users and packages — the
   // assignment says Admin "manages users, packages, the routing table and
-  // the holiday list". New users get the demo password rodic123 (same as
-  // every seeded account); change it before any real use.
+  // the holiday list". Backend change Dec 2026: POST /api/admin/users now
+  // REQUIRES a password and enforces a policy (≥12 chars, ≥1 letter and
+  // ≥1 digit, not the demo password); the old silent demo-password
+  // default is gone. The form collects it (see the password row below);
+  // a client-side check mirrors the policy for a fast error, and any
+  // server 400 surfaces the API's own message via setError.
   const addUser = async (e) => {
     e.preventDefault();
-    setBusy(true); setError(''); setNotice('');
+    setError(''); setNotice('');
+    const pwError = passwordPolicyError(userForm.password);
+    if (pwError) { setError(pwError); return; }
+    setBusy(true);
     try {
       const created = await api('/api/admin/users', {
         method: 'POST',
@@ -210,11 +312,15 @@ export default function Admin({ initialTab = 'routing', title, subtitle, visible
           email: userForm.email.trim(),
           role: userForm.role,
           company_id: userForm.company_id ? Number(userForm.company_id) : undefined,
+          password: userForm.password,
         },
       });
       setUsers((prev) => [...prev, { ...created, company: companies.find((c) => c.id === created.company_id)?.name || null }].sort((a, b) => String(a.name).localeCompare(String(b.name))));
-      setUserForm({ name: '', email: '', role: '', company_id: '' });
-      setNotice(`User ${created.name} added (demo password rodic123).`);
+      setUserForm({ name: '', email: '', role: '', company_id: '', password: '' });
+      setShowPw(false);
+      // The password is deliberately NOT echoed here — share it with the
+      // new user through a secure channel; it is not shown again.
+      setNotice(`User ${created.name} added. Share their password with them securely — it is not shown again.`);
       await refreshAudit();
     } catch (err) { setError(err.message); } finally { setBusy(false); }
   };
@@ -256,6 +362,11 @@ export default function Admin({ initialTab = 'routing', title, subtitle, visible
         await deleteAdminPackage(target.code);
         setPackages((prev) => prev.filter((p) => p.code !== target.code));
         setNotice(`Package ${target.code} deleted.`);
+        await refreshAudit();
+      } else if (target.kind === 'leave') {
+        await api(`/api/admin/leave/${target.id}`, { method: 'DELETE' });
+        setLeaveRows((prev) => prev.filter((l) => l.id !== target.id));
+        setNotice('Leave record deleted.');
         await refreshAudit();
       } else {
         await deleteAdminHoliday(target.id);
@@ -333,14 +444,24 @@ export default function Admin({ initialTab = 'routing', title, subtitle, visible
     ['routing', 'Routing rules'],
     ['packages', 'Packages'],
     ['holidays', 'Holidays'],
+    ['leave', 'Leave'],
     ['clock', 'Test clock'],
     ['outbox', 'Outbox'],
     ['users', 'Users'],
     ['audit', 'Admin audit'],
+    ['settings', 'Settings'],
   ];
   // Redesign, 3 Dec 2026: a single-tab sidebar view hides the tab bar.
   const shownTabs = visibleTabs ? allTabs.filter(([key]) => visibleTabs.includes(key)) : allTabs;
   const showTabBar = shownTabs.length > 1;
+
+  // Test-clock deadline progression: the next working days from the
+  // effective time, on the SLA calendar — deadlines and escalations
+  // advance along these days while the test clock is on.
+  const clockFrom = effectiveNow || serverTime;
+  const clockDays = clockFrom
+    ? workingDayStrip(clockFrom, new Date(new Date(clockFrom).getTime() + 14 * 86400000))
+    : [];
 
   return (
     <>
@@ -363,12 +484,16 @@ export default function Admin({ initialTab = 'routing', title, subtitle, visible
             <h3 id="delete-confirm-title">
               {pendingDelete.kind === 'package'
                 ? `Delete package ${pendingDelete.code}?`
-                : `Delete ${pendingDelete.label}?`}
+                : pendingDelete.kind === 'leave'
+                  ? `Delete leave record?`
+                  : `Delete ${pendingDelete.label}?`}
             </h3>
             <p>
               {pendingDelete.kind === 'package'
                 ? 'This cannot be undone. The server will refuse if a routing rule or a grievance still uses this package.'
-                : 'Future SLA calculations will treat it as a working day.'}
+                : pendingDelete.kind === 'leave'
+                  ? `This removes the leave record for ${pendingDelete.label}. The alternate officer will no longer be recorded for those dates.`
+                  : 'Future SLA calculations will treat it as a working day.'}
             </p>
             <div className="btn-row">
               <button className="btn danger" type="button" onClick={confirmPendingDelete} disabled={busy}>Delete</button>
@@ -381,7 +506,7 @@ export default function Admin({ initialTab = 'routing', title, subtitle, visible
       {showTabBar && (
         <div className="tabs" role="tablist">
           {shownTabs.map(([key, label]) => (
-            <button key={key} role="tab" className={tab === key ? 'active' : ''} onClick={() => setTab(key)}>{label}</button>
+            <button key={key} role="tab" aria-selected={tab === key} className={tab === key ? 'active' : ''} onClick={() => setTab(key)}>{label}</button>
           ))}
         </div>
       )}
@@ -395,25 +520,9 @@ export default function Admin({ initialTab = 'routing', title, subtitle, visible
               now requires both selects as well. */}
           <p className="sub">All three levels are required: a rule with no L2 or L3 officer would leave an escalated grievance with nobody to assign to.</p>
           {rules.length === 0 ? (
-            <EmptyState icon="🗺️" title="No routing rules" text="Add the first rule below." />
+            <EmptyState icon={<Map size={34} />} title="No routing rules" text="Add the first rule below." />
           ) : (
-            <div className="table-wrap">
-              <table>
-                <thead><tr><th>Category</th><th>Package</th><th>Level 1</th><th>Level 2</th><th>Level 3</th><th>From</th></tr></thead>
-                <tbody>
-                  {rules.map((r) => (
-                    <tr key={r.id}>
-                      <td>{CATEGORIES[r.category] || r.category}</td>
-                      <td>{r.package_code}</td>
-                      <td>{r.l1_name || '—'}</td>
-                      <td>{r.l2_name || '—'}</td>
-                      <td>{r.l3_name || '—'}</td>
-                      <td className="num">{fmtDay(r.effective_from)}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
+            <RoutingMatrix rules={rules} packages={packages} />
           )}
           <h3 style={{ marginTop: 22 }}>Add / change a rule</h3>
           <form onSubmit={addRule}>
@@ -467,6 +576,8 @@ export default function Admin({ initialTab = 'routing', title, subtitle, visible
         <div className="card">
           <h2>Holidays</h2>
           <p className="sub">Days the SLA clock skips, in addition to Sundays and 2nd / 4th Saturdays.</p>
+          <WorkingDayCalendar holidays={holidays} />
+          <h3 style={{ marginTop: 22 }}>Holiday list</h3>
           <div className="table-wrap">
             <table>
               <thead><tr><th>Date</th><th>Label</th><th>Action</th></tr></thead>
@@ -496,6 +607,86 @@ export default function Admin({ initialTab = 'routing', title, subtitle, visible
             </div>
             <div className="btn-row">
               <button className="btn" type="submit" disabled={busy}>Add holiday</button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {tab === 'leave' && (
+        <div className="card">
+          <h2>Officer leave — variant D</h2>
+          <p className="sub">Leave rows name the alternate officer who covers while an officer is away. The alternate must hold the same officer role, and cannot be the officer themselves.</p>
+          <div className="route-note" style={{ marginBottom: 14 }}>
+            <Info size={15} aria-hidden="true" />
+            <span><strong>Variant D is INACTIVE by default.</strong> This tab manages configuration only — leave rows do not change routing or escalation until the variant is activated. Existing grievances are unaffected.</span>
+          </div>
+          {leaveRows.length === 0 ? (
+            <EmptyState icon={<CalendarDays size={34} />} title="No leave recorded" text="Record the first leave below." />
+          ) : (
+            <div className="table-wrap">
+              <table>
+                <thead><tr><th>Officer</th><th>Alternate officer</th><th>From</th><th>To</th><th>Action</th></tr></thead>
+                <tbody>
+                  {leaveRows.map((l) => (
+                    <tr key={l.id}>
+                      <td>{l.officer_name}</td>
+                      <td>{l.alternate_name}</td>
+                      <td className="num">{fmtDay(l.from_date)}</td>
+                      <td className="num">{fmtDay(l.to_date)}</td>
+                      <td><button className="btn ghost small" type="button" onClick={() => deleteLeave(l.id)} disabled={busy}>Delete</button></td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+          <h3 style={{ marginTop: 22 }}>Record leave</h3>
+          <form onSubmit={addLeave}>
+            <div className="row">
+              <div>
+                <label htmlFor="lv-officer">Officer on leave</label>
+                <select
+                  id="lv-officer"
+                  value={leaveForm.officer_id}
+                  onChange={(e) => setLeaveForm({ ...leaveForm, officer_id: e.target.value, alternate_id: '' })}
+                  required
+                >
+                  <option value="">Select…</option>
+                  {allOfficers.map((u) => <option key={u.id} value={u.id}>{u.name} — {roleLabel(u.role)}</option>)}
+                </select>
+              </div>
+              <div>
+                <label htmlFor="lv-alt">Alternate officer (same role)</label>
+                <select
+                  id="lv-alt"
+                  value={leaveForm.alternate_id}
+                  onChange={(e) => setLeaveForm({ ...leaveForm, alternate_id: e.target.value })}
+                  required
+                  disabled={!leaveForm.officer_id}
+                >
+                  <option value="">{leaveForm.officer_id ? 'Select…' : 'Choose the officer first…'}</option>
+                  {allOfficers
+                    .filter((u) => {
+                      const officer = allOfficers.find((o) => String(o.id) === String(leaveForm.officer_id));
+                      return officer && u.role === officer.role && String(u.id) !== String(leaveForm.officer_id);
+                    })
+                    .map((u) => <option key={u.id} value={u.id}>{u.name} — {roleLabel(u.role)}</option>)}
+                </select>
+                <p className="muted" style={{ margin: '4px 0 0' }}>Only officers holding the same role are offered — the server enforces this too.</p>
+              </div>
+            </div>
+            <div className="row">
+              <div>
+                <label htmlFor="lv-from">From</label>
+                <input id="lv-from" type="date" value={leaveForm.from_date} onChange={(e) => setLeaveForm({ ...leaveForm, from_date: e.target.value })} required />
+              </div>
+              <div>
+                <label htmlFor="lv-to">To</label>
+                <input id="lv-to" type="date" value={leaveForm.to_date} onChange={(e) => setLeaveForm({ ...leaveForm, to_date: e.target.value })} required />
+              </div>
+            </div>
+            <div className="btn-row">
+              <button className="btn" type="submit" disabled={busy}>Record leave</button>
             </div>
           </form>
         </div>
@@ -533,6 +724,20 @@ export default function Admin({ initialTab = 'routing', title, subtitle, visible
           <div className="btn-row" style={{ marginTop: 0, marginBottom: 12 }}>
             <button className="btn ghost small" type="button" onClick={refreshServerTime} disabled={busy}>↻ Refresh server time</button>
           </div>
+          {clockDays.length > 0 && (
+            <div className="clock-strip" style={{ marginBottom: 14 }}>
+              <div className="clock-row">
+                <span className="clock-lbl">Deadline progression</span>
+                <span className="wd-cal">
+                  {clockDays.slice(0, 10).map((d, i) => (
+                    <span key={d.date.toISOString()} className={`wd-day ${i === 0 ? 'today' : 'future'}`} title={fmtDay(d.date)}>{d.day}</span>
+                  ))}
+                  {clockDays.length > 10 && <span className="wd-more">+{clockDays.length - 10} more</span>}
+                </span>
+              </div>
+              <p className="muted" style={{ margin: 0 }}>Next working days from the effective time above — Sundays, 2nd &amp; 4th Saturdays and holidays are skipped. Set the clock past a deadline, run the sweep, and watch the case escalate.</p>
+            </div>
+          )}
           <form onSubmit={saveClock}>
             <label style={{ display: 'flex', gap: 8, alignItems: 'center', fontWeight: 500, color: 'var(--text)' }}>
               <input type="checkbox" style={{ width: 'auto' }} checked={clockForm.enabled}
@@ -580,7 +785,7 @@ export default function Admin({ initialTab = 'routing', title, subtitle, visible
             <button className="btn ghost small" type="button" onClick={retryOutbox} disabled={busy}>↻ Run retry pass</button>
           </div>
           {!outbox || outbox.rows.length === 0 ? (
-            <EmptyState icon="📬" title="Outbox is empty" text="No email notifications have been queued yet." />
+            <EmptyState icon={<Mail size={34} />} title="Outbox is empty" text="No email notifications have been queued yet." />
           ) : (
             <div className="table-wrap">
               <table>
@@ -606,7 +811,9 @@ export default function Admin({ initialTab = 'routing', title, subtitle, visible
       {tab === 'users' && (
         <div className="card">
           <h2>Users</h2>
-          <p className="sub">Seed accounts for the demo. Password for every demo account is <code>rodic123</code> — change it before any real use.</p>
+          {/* C-1: the demo-password note renders only in dev / localhost —
+              a production build never prints the demo credential. */}
+          {demoEnabled() && <p className="sub">Seed accounts for the demo. Password for every demo account is <code>rodic123</code> — change it before any real use.</p>}
           <div className="table-wrap">
             <table>
               <thead><tr><th>Name</th><th>Email</th><th>Role</th><th>Company</th></tr></thead>
@@ -615,7 +822,20 @@ export default function Admin({ initialTab = 'routing', title, subtitle, visible
                   <tr key={u.id}>
                     <td>{u.name}</td>
                     <td>{u.email}</td>
-                    <td>{roleLabel(u.role)}</td>
+                    <td>
+                      <span className={`role-chip ${u.role === 'admin' ? 'admin' : u.role === 'contractor' ? 'contractor' : 'officer'}`}>
+                        {u.role === 'admin' ? <ShieldCheck aria-hidden="true" /> : u.role === 'contractor' ? <Building2 aria-hidden="true" /> : <UserRound aria-hidden="true" />}
+                        {roleLabel(u.role)}
+                      </span>
+                      <span className="perm-list">
+                        {(u.role === 'admin'
+                          ? ['Users', 'Packages', 'Routing', 'Holidays', 'Leave', 'Clock', 'Audit']
+                          : u.role === 'contractor'
+                            ? ['Raise grievance', 'Track own cases']
+                            : ['Grievances', 'Escalations', 'Reports']
+                        ).map((p) => <span key={p} className="chip">{p}</span>)}
+                      </span>
+                    </td>
                     <td>{u.company || 'Rodic Consultants'}</td>
                   </tr>
                 ))}
@@ -654,10 +874,44 @@ export default function Admin({ initialTab = 'routing', title, subtitle, visible
                 </select>
               </div>
             </div>
+            <div className="row">
+              <div>
+                <label htmlFor="u-password">Password</label>
+                <div className="pw-field">
+                  <input
+                    id="u-password"
+                    type={showPw ? 'text' : 'password'}
+                    value={userForm.password}
+                    onChange={(e) => setUserForm({ ...userForm, password: e.target.value })}
+                    placeholder="At least 12 characters, letter + digit"
+                    autoComplete="new-password"
+                    minLength={12}
+                    required
+                  />
+                  <button
+                    className="icon-btn"
+                    type="button"
+                    onClick={() => setShowPw((v) => !v)}
+                    aria-label={showPw ? 'Hide password' : 'Show password'}
+                    title={showPw ? 'Hide password' : 'Show password'}
+                  >
+                    {showPw ? <EyeOff /> : <Eye />}
+                  </button>
+                  <button
+                    className="btn ghost small"
+                    type="button"
+                    onClick={() => { setUserForm((prev) => ({ ...prev, password: generatePassword() })); setShowPw(true); }}
+                    title="Generate a password that meets the policy"
+                  >
+                    <KeyRound size={15} /> Generate
+                  </button>
+                </div>
+              </div>
+            </div>
             <div className="btn-row">
               <button className="btn" type="submit" disabled={busy}>Add user</button>
             </div>
-            <p className="muted" style={{ marginTop: 8 }}>New users get the demo password <code>rodic123</code>.</p>
+            <p className="muted" style={{ marginTop: 8 }}>Password must be at least 12 characters with at least one letter and one digit, and cannot be the demo password. Share it with the new user securely — it is not shown again after adding.</p>
           </form>
         </div>
       )}
@@ -712,24 +966,50 @@ export default function Admin({ initialTab = 'routing', title, subtitle, visible
             <button className="btn ghost small" type="button" onClick={refreshAudit} disabled={busy}>↻ Refresh audit trail</button>
           </div>
           {adminAudit.length === 0 ? (
-            <EmptyState icon="📜" title="No admin changes yet" text="User, package and routing-rule changes will appear here." />
+            <EmptyState icon={<ScrollText size={34} />} title="No admin changes yet" text="User, package and routing-rule changes will appear here." />
           ) : (
-            <div className="table-wrap">
-              <table>
-                <thead><tr><th>When</th><th>Action</th><th>Details</th><th>By</th></tr></thead>
-                <tbody>
-                  {adminAudit.map((a) => (
-                    <tr key={a.id}>
-                      <td className="num">{fmtDate(a.created_at)}</td>
-                      <td>{String(a.action || '').replace(/_/g, ' ')}</td>
-                      <td>{a.new_value || a.field || '—'}</td>
-                      <td>{a.actor_name || 'System'}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
+            <ActivityTimeline items={adminAudit.map((a) => ({
+              id: a.id,
+              icon: <ScrollText size={15} />,
+              tone: 'orange',
+              title: (
+                <>
+                  <strong>{String(a.action || '').replace(/_/g, ' ')}</strong>
+                  {a.new_value ? <> — {fmtValue(a.new_value)}</> : a.field ? <> — {a.field}</> : null}
+                </>
+              ),
+              time: `${a.actor_name || 'System'} · ${fmtDate(a.created_at)}`,
+            }))} />
           )}
+        </div>
+      )}
+
+      {tab === 'settings' && (
+        <div className="card">
+          <h2>Settings</h2>
+          <p className="sub">Portal preferences and build information.</p>
+          <h3>Appearance</h3>
+          <p className="sub">The theme applies to every page immediately and is remembered on this device (same setting as the toggle in the top navigation).</p>
+          <div className="btn-row" style={{ marginTop: 0 }} role="group" aria-label="Theme preference">
+            <button type="button" className={themePref === 'light' ? 'btn' : 'btn ghost'} onClick={() => applyThemePref('light')}>
+              <Sun size={15} aria-hidden="true" /> Light
+            </button>
+            <button type="button" className={themePref === 'dark' ? 'btn' : 'btn ghost'} onClick={() => applyThemePref('dark')}>
+              <Moon size={15} aria-hidden="true" /> Dark
+            </button>
+          </div>
+          <p className="muted" style={{ marginTop: 10 }}>Current theme: <strong>{themePref === 'dark' ? 'Dark' : 'Light'}</strong> — stored in this browser, kept after refresh.</p>
+          <h3 style={{ marginTop: 22 }}>About this build</h3>
+          <dl className="kv">
+            <dt>Version</dt><dd>1.0.0 — Case Study, Assignment 2</dd>
+            <dt>Stack</dt><dd>React + Node.js/Express + PostgreSQL</dd>
+            <dt>Server time</dt><dd>{serverTime ? fmtDate(serverTime) : '—'} IST</dd>
+            <dt>Effective time</dt><dd>{effectiveNow ? fmtDate(effectiveNow) : serverTime ? fmtDate(serverTime) : '—'} IST{clock?.enabled ? ' — test clock is ON' : ''}</dd>
+            <dt>Data</dt><dd>Demo build — sample seed data for the case-study evaluation.</dd>
+          </dl>
+          <div className="btn-row">
+            <button className="btn ghost small" type="button" onClick={refreshServerTime} disabled={busy}>↻ Refresh server time</button>
+          </div>
         </div>
       )}
     </>

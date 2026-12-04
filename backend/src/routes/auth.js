@@ -1,6 +1,7 @@
 import express from 'express';
-import { login, publicUser, requireAuth } from '../auth.js';
+import { changePassword, hashSessionToken, login, publicUser, requireAuth } from '../auth.js';
 import { pool } from '../db.js';
+import { isNonEmptyString } from '../validate.js';
 
 const router = express.Router();
 
@@ -16,11 +17,6 @@ const router = express.Router();
 const MAX_FAILURES = 5;
 const WINDOW_MS = 15 * 60 * 1000;
 const attempts = new Map(); // key -> { failures, firstFailureAt, blockedUntil }
-
-/** Test hook: clear all recorded login attempts (tests/auth.test.js). */
-export function resetLoginAttempts() {
-  attempts.clear();
-}
 
 function attemptKey(req, email) {
   return `${String(email || '').toLowerCase()}|${req.ip || 'unknown'}`;
@@ -56,17 +52,73 @@ function recordSuccess(req, email) {
   attempts.delete(attemptKey(req, email));
 }
 
+/** M-2: audit auth events (scope 'admin'). Best-effort — logging must
+ * never block the auth flow itself. */
+async function auditAuthEvent(action, actorId, email) {
+  try {
+    await pool.query(
+      `INSERT INTO audit_log (grievance_id, scope, actor_id, action, field, old_value, new_value)
+       VALUES (NULL, 'admin', $1, $2, 'user', $3, NULL)`,
+      [actorId ?? null, action, email ?? null]
+    );
+  } catch (err) {
+    console.error('[api] auth audit failed:', err.message);
+  }
+}
+
 router.post('/login', async (req, res, next) => {
   try {
     const { email, password } = req.body;
-    if (!checkRateLimit(req, res, email)) return;
+    // M-7: non-string or missing credentials used to reach pg and throw.
+    if (!isNonEmptyString(email) || !isNonEmptyString(password)) {
+      return res.status(400).json({ error: 'email and password are required' });
+    }
+    if (!checkRateLimit(req, res, email)) {
+      await auditAuthEvent('login_rate_limited', null, email);
+      return;
+    }
     const result = await login(email, password);
     if (!result) {
       recordFailure(req, email);
+      // Best-effort: record the actor when the email belongs to a user.
+      const { rows } = await pool.query('SELECT id FROM users WHERE email = $1', [email])
+        .catch(() => ({ rows: [] }));
+      await auditAuthEvent('login_failed', rows[0]?.id ?? null, email);
       return res.status(401).json({ error: 'Invalid email or password' });
     }
+    // Account flagged by the legacy-hash migration: no session until the
+    // owner sets a new password via /change-password below.
+    if (result.resetRequired) {
+      return res.status(403).json({
+        error: 'Password change required. Set a new password to continue.',
+        password_change_required: true,
+      });
+    }
     recordSuccess(req, email);
+    await auditAuthEvent('login', result.user.id, email);
     res.json(result);
+  } catch (err) { next(err); }
+});
+
+// M-9: change password. Public endpoint, rate-limited like login — the
+// current password is the proof of identity, so a flagged account that
+// cannot log in can still recover. A successful change invalidates every
+// session for the user (see changePassword in auth.js).
+router.post('/change-password', async (req, res, next) => {
+  try {
+    const { email, current_password, new_password } = req.body;
+    if (!email || !current_password || !new_password) {
+      return res.status(400).json({ error: 'email, current_password and new_password are required' });
+    }
+    if (!checkRateLimit(req, res, email)) return;
+    const result = await changePassword(email, current_password, new_password);
+    if (result.error) {
+      recordFailure(req, email);
+      return res.status(400).json({ error: result.error });
+    }
+    recordSuccess(req, email);
+    await auditAuthEvent('password_changed', result.user.id, email);
+    res.json({ ok: true, user: result.user });
   } catch (err) { next(err); }
 });
 
@@ -75,7 +127,17 @@ router.get('/me', requireAuth, (req, res) => res.json(publicUser(req.user)));
 router.post('/logout', requireAuth, async (req, res, next) => {
   try {
     const token = (req.headers.authorization || '').replace('Bearer ', '');
-    await pool.query('DELETE FROM sessions WHERE id = $1', [token]);
+    await pool.query('DELETE FROM sessions WHERE id = $1', [hashSessionToken(token)]);
+    await auditAuthEvent('logout', req.user.id, req.user.email);
+    res.json({ ok: true });
+  } catch (err) { next(err); }
+});
+
+// H-6: log out everywhere — invalidate every session for this user.
+router.post('/logout-all', requireAuth, async (req, res, next) => {
+  try {
+    await pool.query('DELETE FROM sessions WHERE user_id = $1', [req.user.id]);
+    await auditAuthEvent('logout_all', req.user.id, req.user.email);
     res.json({ ok: true });
   } catch (err) { next(err); }
 });

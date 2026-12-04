@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { Send, Paperclip } from 'lucide-react';
 import { api, cachedApi, CATEGORIES } from '../api.js';
 
 export default function NewGrievance({ user, onCreated }) {
@@ -206,6 +207,8 @@ export default function NewGrievance({ user, onCreated }) {
 
       <div className="card">
         <form onSubmit={submit}>
+          <h3 style={{ margin: '2px 0 0', fontSize: 14 }}>1 · Where &amp; what</h3>
+          <p className="sub">The package and category decide which officer the grievance is routed to.</p>
           <div className="row">
             <div>
               <label htmlFor="pkg">Package <span className="req">*</span></label>
@@ -226,6 +229,7 @@ export default function NewGrievance({ user, onCreated }) {
           <label htmlFor="subject">Subject <span className="req">*</span></label>
           <input id="subject" value={subject} onChange={(e) => setSubject(e.target.value)}
             placeholder="e.g. Payment for RA Bill 12 pending for 45 days" required maxLength={200} />
+          <p className="muted" style={{ margin: '4px 0 0', textAlign: 'right' }}>{subject.length}/200</p>
           {dupChecking && <p className="muted" role="status" style={{ margin: '4px 0 0' }}>Checking for earlier similar grievances…</p>}
           {!dupBlocked && liveDup?.length > 0 && (
             <div className="info" role="status" style={{ marginTop: 8 }}>
@@ -243,6 +247,7 @@ export default function NewGrievance({ user, onCreated }) {
             </div>
           )}
 
+          <h3 style={{ margin: '18px 0 0', fontSize: 14 }}>2 · Details</h3>
           <label htmlFor="desc">Description <span className="req">*</span></label>
           <textarea id="desc" value={description} onChange={(e) => setDescription(e.target.value)}
             placeholder="Describe the issue with dates, amounts and what you have already tried…" required />
@@ -261,9 +266,18 @@ export default function NewGrievance({ user, onCreated }) {
           </div>
 
           <div>
+            <h3 style={{ margin: '18px 0 0', fontSize: 14 }}>3 · Evidence &amp; amounts</h3>
             <label htmlFor="files">Attachments (optional — bill, RFI, photos)</label>
             <input id="files" type="file" multiple onChange={(e) => setFiles([...(e.target.files || [])])} />
-            {files.length > 0 && <p className="muted" style={{ margin: '4px 0 0' }}>{files.length} file(s) selected — uploaded with the grievance.</p>}
+            {files.length > 0 && (
+              <ul style={{ listStyle: 'none', margin: '8px 0 0', padding: 0 }}>
+                {files.map((f, i) => (
+                  <li key={`${f.name}-${i}`} className="muted" style={{ display: 'flex', gap: 6, alignItems: 'center', padding: '2px 0' }}>
+                    <Paperclip size={13} aria-hidden="true" /> {f.name} · {(f.size / 1024).toFixed(0)} KB
+                  </li>
+                ))}
+              </ul>
+            )}
           </div>
 
           {(dup || liveDup?.length > 0) && (
@@ -278,7 +292,7 @@ export default function NewGrievance({ user, onCreated }) {
 
           <div className="btn-row">
             <button className="btn" type="submit" disabled={busy}>
-              {busy ? 'Submitting…' : 'Submit grievance'}
+              <Send size={15} aria-hidden="true" /> {busy ? 'Submitting…' : 'Submit grievance'}
             </button>
           </div>
           <p className="muted" style={{ marginTop: 10 }}>

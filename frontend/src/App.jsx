@@ -1,4 +1,9 @@
-import { useEffect, useState, useCallback } from 'react';
+import { useEffect, useState, useCallback, useRef } from 'react';
+import {
+  LayoutDashboard, FolderKanban, PlusCircle, AlertTriangle, Bell,
+  BarChart3, Map, CalendarDays, Users, ScrollText, Clock3, Menu,
+  Moon, Sun, LogOut, Search, Settings,
+} from 'lucide-react';
 import { api, setToken, getToken, roleLabel } from './api.js';
 import { parseRoute, viewToPath, routeView } from './router.js';
 import { readStoredTheme, writeStoredTheme, toggleTheme } from './theme.js';
@@ -22,27 +27,28 @@ const NAV_SECTIONS = [
   {
     label: 'Main',
     items: [
-      { name: 'dashboard', label: 'Dashboard', icon: '▦' },
-      { name: 'grievances', label: 'Grievances', icon: '🗂' },
-      { name: 'new', label: 'Raise Grievance', icon: '+', roles: ['contractor'] },
-      { name: 'escalations', label: 'Escalations', icon: '⚠', roles: ['officer_l1', 'officer_l2', 'officer_l3', 'admin'] },
-      { name: 'notifications', label: 'Notifications', icon: '🔔', badge: true },
+      { name: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
+      { name: 'grievances', label: 'Grievances', icon: FolderKanban },
+      { name: 'new', label: 'Raise Grievance', icon: PlusCircle, roles: ['contractor'] },
+      { name: 'escalations', label: 'Escalations', icon: AlertTriangle, roles: ['officer_l1', 'officer_l2', 'officer_l3', 'admin'] },
+      { name: 'notifications', label: 'Notifications', icon: Bell, badge: true },
     ],
   },
   {
     label: 'Insights',
     items: [
-      { name: 'reports', label: 'Reports & Analytics', icon: '📊', roles: ['officer_l1', 'officer_l2', 'officer_l3', 'admin'] },
+      { name: 'reports', label: 'Reports & Analytics', icon: BarChart3, roles: ['officer_l1', 'officer_l2', 'officer_l3', 'admin'] },
     ],
   },
   {
     label: 'Administration',
     items: [
-      { name: 'packages', label: 'Packages & Routing', icon: '🗺', roles: ['admin'] },
-      { name: 'holidays', label: 'Holiday Management', icon: '📅', roles: ['admin'] },
-      { name: 'users', label: 'User Management', icon: '👥', roles: ['admin'] },
-      { name: 'audit', label: 'Audit Logs', icon: '📜', roles: ['admin'] },
-      { name: 'clock', label: 'Test Clock', icon: '🕐', roles: ['admin'], tag: 'Dev' },
+      { name: 'packages', label: 'Packages & Routing', icon: Map, roles: ['admin'] },
+      { name: 'holidays', label: 'Holiday Management', icon: CalendarDays, roles: ['admin'] },
+      { name: 'users', label: 'User Management', icon: Users, roles: ['admin'] },
+      { name: 'audit', label: 'Audit Logs', icon: ScrollText, roles: ['admin'] },
+      { name: 'clock', label: 'Test Clock', icon: Clock3, roles: ['admin'], tag: 'Dev' },
+      { name: 'settings', label: 'Settings', icon: Settings, roles: ['admin'] },
     ],
   },
 ];
@@ -59,6 +65,7 @@ const VIEW_TITLES = {
   users: 'User Management',
   audit: 'Audit Logs',
   clock: 'Test Clock',
+  settings: 'Settings',
   admin: 'Admin',
   notifications: 'Notifications',
 };
@@ -78,6 +85,19 @@ export default function App() {
   const [theme, setTheme] = useState(() => readStoredTheme());
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [topSearch, setTopSearch] = useState('');
+  const searchRef = useRef(null);
+
+  // ⌘K / Ctrl+K focuses the top search from anywhere in the app.
+  useEffect(() => {
+    const onKey = (e) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        searchRef.current?.focus();
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, []);
 
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', theme);
@@ -184,6 +204,7 @@ export default function App() {
 
   return (
     <div className="app-shell">
+      <a className="skip-link" href="#main-content">Skip to main content</a>
       {drawerOpen && (
         <button className="drawer-backdrop" aria-label="Close navigation menu" onClick={() => setDrawerOpen(false)} />
       )}
@@ -199,21 +220,24 @@ export default function App() {
             return (
               <div key={section.label}>
                 <div className="nav-section">{section.label}</div>
-                {items.map((item) => (
-                  <button
-                    key={item.name}
-                    className={isActive(item.name) ? 'active' : ''}
-                    aria-current={isActive(item.name) ? 'page' : undefined}
-                    onClick={() => nav(item.name)}
-                  >
-                    <span className="ico" aria-hidden="true">{item.icon}</span>
-                    {item.label}
-                    {item.badge && unread > 0 && (
-                      <span className="count-badge" aria-label={`${unread} unread notifications`}>{unread}</span>
-                    )}
-                    {item.tag && <span className="tag">{item.tag}</span>}
-                  </button>
-                ))}
+                {items.map((item) => {
+                  const Icon = item.icon;
+                  return (
+                    <button
+                      key={item.name}
+                      className={isActive(item.name) ? 'active' : ''}
+                      aria-current={isActive(item.name) ? 'page' : undefined}
+                      onClick={() => nav(item.name)}
+                    >
+                      <span className="ico" aria-hidden="true"><Icon /></span>
+                      {item.label}
+                      {item.badge && unread > 0 && (
+                        <span className="count-badge" aria-label={`${unread} unread notifications`}>{unread}</span>
+                      )}
+                      {item.tag && <span className="tag">{item.tag}</span>}
+                    </button>
+                  );
+                })}
               </div>
             );
           })}
@@ -221,18 +245,20 @@ export default function App() {
         <div className="side-user">
           <span className="avatar" aria-hidden="true">{initials}</span>
           <span className="who"><b>{user.name}</b><span>{roleLabel(user.role)}</span></span>
-          <button onClick={logout}>Sign out</button>
+          <button onClick={logout} aria-label="Sign out" title="Sign out"><LogOut size={15} aria-hidden="true" /></button>
         </div>
       </aside>
 
       <div className="main-col">
         <header className="topbar">
           <button className="icon-btn hamburger" aria-label="Open navigation menu" onClick={() => setDrawerOpen(true)}>
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16" /></svg>
+            <Menu aria-hidden="true" />
           </button>
           <div className="crumb">{VIEW_TITLES[view.name] || 'Dashboard'} <span>· Rodic Consultants</span></div>
           <div className="top-search">
+            <Search size={15} style={{ position: 'absolute', margin: '11px 0 0 11px', color: 'var(--faint)', pointerEvents: 'none' }} aria-hidden="true" />
             <input
+              ref={searchRef}
               type="search"
               value={topSearch}
               onChange={(e) => setTopSearch(e.target.value)}
@@ -242,26 +268,24 @@ export default function App() {
                   setTopSearch('');
                 }
               }}
-              placeholder="Search grievance number or subject…"
+              placeholder="Search grievances, packages…"
               aria-label="Search grievances"
+              style={{ paddingLeft: 32, paddingRight: 40 }}
             />
+            <kbd className="search-kbd" aria-hidden="true">⌘K</kbd>
           </div>
           <div className="top-actions">
             <button className="icon-btn" onClick={() => nav('notifications')} aria-label={`Notifications${unread > 0 ? `, ${unread} unread` : ''}`}>
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9" /><path d="M13.7 21a2 2 0 0 1-3.4 0" /></svg>
+              <Bell aria-hidden="true" />
               {unread > 0 && <span className="unread-dot" aria-hidden="true" />}
             </button>
             <button className="icon-btn" onClick={onToggleTheme} aria-label={theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'} title={theme === 'dark' ? 'Light mode' : 'Dark mode'}>
-              {theme === 'dark' ? (
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4" /><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4" /></svg>
-              ) : (
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M21 12.8A9 9 0 1 1 11.2 3 7 7 0 0 0 21 12.8z" /></svg>
-              )}
+              {theme === 'dark' ? <Sun aria-hidden="true" /> : <Moon aria-hidden="true" />}
             </button>
           </div>
         </header>
 
-        <main className="content">
+        <main className="content" key={view.name} id="main-content" tabIndex={-1}>
           <div className="banner">
             <strong>Demo build — sample data.</strong> All grievances, companies, officers and holidays
             shown are clearly-labelled seed data for the Rodic case-study evaluation. Server time is
@@ -276,7 +300,7 @@ export default function App() {
           )}
 
           {view.name === 'dashboard' && (
-            <Dashboard user={user} onOpen={(id, number) => nav('detail', { id, number })} onFilter={(f) => nav('grievances', { preset: f })} />
+            <Dashboard user={user} onOpen={(id, number) => nav('detail', { id, number })} onFilter={(f) => nav('grievances', { preset: f })} onEscalations={() => nav('escalations')} />
           )}
           {view.name === 'grievances' && (
             <Grievances user={user} preset={view.preset} onOpen={(id, number) => nav('detail', { id, number })} onNew={() => nav('new')} />
@@ -300,7 +324,7 @@ export default function App() {
             <Admin initialTab="holidays" title="Holiday Management" subtitle="Days the SLA clock skips, in addition to Sundays and 2nd / 4th Saturdays." visibleTabs={['holidays']} />
           )}
           {view.name === 'users' && isAdmin && (
-            <Admin initialTab="users" title="User Management" subtitle="Officers, contractors and admins. New users get the demo password rodic123 — change it before any real use." visibleTabs={['users']} />
+            <Admin initialTab="users" title="User Management" subtitle="Officers, contractors and admins." visibleTabs={['users']} />
           )}
           {view.name === 'audit' && isAdmin && (
             <Admin initialTab="audit" title="Audit Logs" subtitle="Every admin config change — users, packages and routing rules — who made it and when." visibleTabs={['audit']} />
@@ -308,15 +332,30 @@ export default function App() {
           {view.name === 'clock' && isAdmin && (
             <Admin initialTab="clock" title="Test Clock" subtitle="Move the server clock forward to verify SLA expiry and escalation without waiting days. Development only — disabled on the live deployment." visibleTabs={['clock']} />
           )}
+          {view.name === 'settings' && isAdmin && (
+            <Admin initialTab="settings" title="Settings" subtitle="Portal preferences and build information." visibleTabs={['settings']} />
+          )}
           {view.name === 'admin' && isAdmin && <Admin />}
           {view.name === 'notifications' && (
             <Notifications onOpen={(id, number) => nav('detail', { id, number })} onRead={refreshUnread} />
           )}
         </main>
 
-        <footer className="footer">
-          Rodic Consultants · Contractor Grievance Redressal (Case Study — Assignment 2) ·
-          Built by Shruti Yadav · React + Node.js/Express + PostgreSQL
+        <footer className="footer-banner">
+          <div className="fb-brand">
+            <span className="mark" aria-hidden="true">R</span>
+            <div><b>RODIC</b><span>Grievance Redressal</span></div>
+          </div>
+          <div className="fb-tag">Building a Better Tomorrow Together</div>
+          <div className="fb-right">
+            <button className="theme-switch" type="button" role="switch" aria-checked={theme === 'dark'}
+              onClick={onToggleTheme} aria-label={`Switch to ${theme === 'dark' ? 'light' : 'dark'} mode`}>
+              <Sun size={14} aria-hidden="true" /><span>Light</span>
+              <span className="switch-track" aria-hidden="true"><span className="switch-thumb" /></span>
+              <Moon size={14} aria-hidden="true" /><span>Dark</span>
+            </button>
+            <span className="fb-meta">v1.0.0 · Secure • Reliable • Transparent</span>
+          </div>
         </footer>
       </div>
     </div>

@@ -40,12 +40,6 @@ export function istHour(date) {
   return d.getUTCHours();
 }
 
-/** Date at 00:00 IST on the given IST key. */
-export function istMidnight(key) {
-  const [y, m, d] = key.split('-').map(Number);
-  return new Date(Date.UTC(y, m - 1, d) - IST_OFFSET_MS);
-}
-
 /** Date at `hour`:00 IST on the given IST key. */
 export function istAtHour(key, hour) {
   const [y, m, d] = key.split('-').map(Number);
@@ -159,6 +153,120 @@ export function computeSlaStart(submittedAt, holidays = new Set()) {
  */
 export function computeDeadline(slaStartKey, n, holidays = new Set()) {
   return istAtHour(addWorkingDays(slaStartKey, n, holidays), 18);
+}
+
+// ------------------------------------------------------------------
+// Variant B — working-hours SLA (09:30–18:00 IST).
+// Inactive unless variant B is active (see backend/src/variants.js).
+// One working day = 8.5 working hours, so the PDF's day budgets convert
+// as: L1 ack 2 wd = 17 h, L1 resolve 7 wd = 59.5 h, L2/L3 resolve
+// 5 wd = 42.5 h. That conversion is a documented assumption: the PDF
+// states the variant as "counted in working hours (09:30–18:00)"
+// without giving hour budgets. Working days are skipped exactly as in
+// day mode (Sundays, 2nd + 4th Saturdays, DB holidays).
+// ------------------------------------------------------------------
+
+/** Working window, minutes since IST midnight. */
+export const WORK_DAY_START_MINUTES = 9 * 60 + 30; // 09:30 IST
+export const WORK_DAY_END_MINUTES = 18 * 60; // 18:00 IST
+export const WORK_MINUTES_PER_DAY = WORK_DAY_END_MINUTES - WORK_DAY_START_MINUTES; // 510 = 8.5 h
+
+/** Hour budgets for variant B (see the conversion note above). */
+export const ACK_HOURS = 17; // 2 working days
+export const RESOLVE_HOURS_L1 = 59.5; // 7 working days
+export const RESOLVE_HOURS_L2_L3 = 42.5; // 5 working days
+
+/** IST minutes since midnight (0–1439) of `date`. */
+export function istMinutes(date) {
+  const d = new Date(new Date(date).getTime() + IST_OFFSET_MS);
+  return d.getUTCHours() * 60 + d.getUTCMinutes();
+}
+
+/** Date at `minutes` past IST midnight on the given IST key. */
+export function istAtMinutes(key, minutes) {
+  const [y, m, d] = key.split('-').map(Number);
+  return new Date(Date.UTC(y, m - 1, d) + (minutes * 60 * 1000) - IST_OFFSET_MS);
+}
+
+/**
+ * SLA start instant for a grievance submitted at `submittedAt`, in
+ * working-hours mode: before 09:30 starts at 09:30 the same working day;
+ * 09:30–18:00 starts at the submission time; at/after 18:00 (or on a
+ * non-working day) starts at 09:30 on the next working day.
+ */
+export function computeSlaStartHours(submittedAt, holidays = new Set()) {
+  const key = istDateKey(submittedAt);
+  if (!isWorkingDay(key, holidays)) return istAtMinutes(nextWorkingDay(key, holidays), WORK_DAY_START_MINUTES);
+  const mins = istMinutes(submittedAt);
+  if (mins < WORK_DAY_START_MINUTES) return istAtMinutes(key, WORK_DAY_START_MINUTES);
+  if (mins >= WORK_DAY_END_MINUTES) return istAtMinutes(nextWorkingDay(nextDay(key), holidays), WORK_DAY_START_MINUTES);
+  return new Date(submittedAt);
+}
+
+/**
+ * Add `hours` of working-window time to `startDate`, skipping
+ * non-working days and the hours outside 09:30–18:00 IST. The start
+ * instant itself is normalised the same way as computeSlaStartHours
+ * (a start before 09:30 begins at 09:30; a start at/after 18:00 — or on
+ * a non-working day — begins at 09:30 on the next working day).
+ */
+export function addWorkingHours(startDate, hours, holidays = new Set()) {
+  let remaining = Math.round(hours * 60); // whole minutes
+  if (remaining <= 0) return new Date(startDate);
+  let cur = new Date(startDate);
+  // Guard against an unbounded loop on pathological input.
+  for (let guard = 0; guard < 3660 && remaining > 0; guard++) {
+    const key = istDateKey(cur);
+    if (!isWorkingDay(key, holidays)) {
+      cur = istAtMinutes(nextWorkingDay(key, holidays), WORK_DAY_START_MINUTES);
+      continue;
+    }
+    const mins = istMinutes(cur);
+    if (mins < WORK_DAY_START_MINUTES) {
+      cur = istAtMinutes(key, WORK_DAY_START_MINUTES);
+      continue;
+    }
+    if (mins >= WORK_DAY_END_MINUTES) {
+      cur = istAtMinutes(nextWorkingDay(nextDay(key), holidays), WORK_DAY_START_MINUTES);
+      continue;
+    }
+    const available = WORK_DAY_END_MINUTES - mins;
+    const take = Math.min(remaining, available);
+    cur = new Date(cur.getTime() + take * 60 * 1000);
+    remaining -= take;
+  }
+  return cur;
+}
+
+/** Deadline instant `hours` of working-window time after `slaStartDate`. */
+export function computeDeadlineHours(slaStartDate, hours, holidays = new Set()) {
+  return addWorkingHours(slaStartDate, hours, holidays);
+}
+
+/**
+ * Working-window minutes in [startDate, endDate): only the minutes
+ * inside 09:30–18:00 IST on working days count. Used for variant-B
+ * pause accounting (a pause from Fri 17:00 to Tue 09:30 with Monday a
+ * holiday is exactly 60 minutes, not 3.5 days).
+ */
+export function workingMinutesBetween(startDate, endDate, holidays = new Set()) {
+  const start = new Date(startDate);
+  const end = new Date(endDate);
+  if (end <= start) return 0;
+  let total = 0;
+  let key = istDateKey(start);
+  const endKey = istDateKey(end);
+  while (key <= endKey) {
+    if (isWorkingDay(key, holidays)) {
+      const winStart = istAtMinutes(key, WORK_DAY_START_MINUTES);
+      const winEnd = istAtMinutes(key, WORK_DAY_END_MINUTES);
+      const from = start > winStart ? start : winStart;
+      const to = end < winEnd ? end : winEnd;
+      if (to > from) total += (to - from) / 60000;
+    }
+    key = nextDay(key);
+  }
+  return total;
 }
 
 /** Human-readable IST timestamp for user-facing text, e.g. '27/11/2026, 6:00:00 pm'.

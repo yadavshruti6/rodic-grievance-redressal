@@ -14,17 +14,27 @@
  * contractor reply.
  */
 
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { getNow } from '../clock.js';
 import { pool, withTx } from '../db.js';
 import { notify } from './notifications.js';
+import { sweepOrphanUploads } from '../attachments.js';
+import { resolveOfficerOn, slaMode } from '../variants.js';
+
+// Canonical upload dir: backend/uploads (same dir the grievance routes
+// write to). services/ is two levels below backend/.
+const UPLOAD_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', '..', 'uploads');
 import {
   AUTO_CLOSE_DAYS,
   ageWorkingDays,
   resolveDaysForLevel,
+  resolveHoursForLevel,
 } from './sla.js';
 import {
   addWorkingDays,
   computeDeadline,
+  computeDeadlineHours,
   formatIST,
   istAtHour,
   istDateKey,
@@ -175,8 +185,19 @@ export async function runEscalationSweep(nowOverride) {
 
       if (fromLevel < 3) {
         const toLevel = fromLevel + 1;
-        const newDeadline = computeDeadline(nowKey, resolveDaysForLevel(toLevel), holidays);
-        const newOfficer = officerForLevel(g, toLevel);
+        // VARIANT-DEPENDENT (variant B): when B is active the fresh
+        // deadline is counted in working hours from the escalation
+        // instant (42.5 h at L2/L3); otherwise (core) it is 5 working
+        // days from today at 18:00 IST. Inactive by default.
+        const newDeadline = slaMode() === 'working-hours'
+          ? computeDeadlineHours(now, resolveHoursForLevel(toLevel), holidays)
+          : computeDeadline(nowKey, resolveDaysForLevel(toLevel), holidays);
+        // VARIANT-DEPENDENT (variant D): when D is active and the
+        // rostered officer for the new level is on leave, the case goes
+        // to their named alternate; the rostered id stays in the
+        // levelN_officer_id snapshot. Core: newOfficer is the rostered one.
+        const resolved = await resolveOfficerOn(client, officerForLevel(g, toLevel), nowKey);
+        const newOfficer = resolved.officerId;
         await client.query(
           `UPDATE grievances
               SET level=$2, current_officer_id=$3, resolve_deadline=$4,
@@ -187,6 +208,18 @@ export async function runEscalationSweep(nowOverride) {
         await audit(client, g.id, null, 'escalate', 'level', String(fromLevel), String(toLevel));
         await audit(client, g.id, null, 'escalate', 'resolve_deadline',
           new Date(g.resolve_deadline).toISOString(), newDeadline.toISOString());
+        if (resolved.alternateOfficerId) {
+          const { rows: names } = await client.query(
+            'SELECT id, name FROM users WHERE id = ANY($1::int[])',
+            [[resolved.rosteredOfficerId, resolved.alternateOfficerId]]
+          );
+          const rosteredName = names.find((u) => u.id === resolved.rosteredOfficerId)?.name
+            ?? `officer #${resolved.rosteredOfficerId}`;
+          const alternateName = names.find((u) => u.id === resolved.alternateOfficerId)?.name
+            ?? `officer #${resolved.alternateOfficerId}`;
+          await audit(client, g.id, null, 'route_alternate', 'current_officer_id',
+            `${rosteredName} (rostered)`, `${alternateName} (alternate, on leave cover)`);
+        }
         await notify(client, [g.raised_by_id, newOfficer, officerForLevel(g, fromLevel), ...(await adminIds(client))], g.id,
           'escalated', `Grievance ${g.number} escalated to Level ${toLevel}`,
           `The deadline passed without action, so the grievance moved from Level ${fromLevel} to Level ${toLevel}. New deadline: ${formatIST(newDeadline)} IST.`,
@@ -237,7 +270,25 @@ export function startEscalationScheduler(intervalMs = 60_000) {
     }
   };
   tick(); // pick up anything overdue since the last run (restart-safe)
-  return setInterval(tick, intervalMs);
+  const timer = setInterval(tick, intervalMs);
+  // M-5: hourly orphan-upload sweep (files in backend/uploads with no
+  // attachments row and older than one hour — a younger file may still
+  // be mid-upload). Only the api process runs it; the same sweep is
+  // available on demand at POST /api/admin/uploads/sweep.
+  const sweepTick = async () => {
+    try {
+      const r = await sweepOrphanUploads(pool, UPLOAD_DIR);
+      if (r.deleted) console.log('[uploads] orphan sweep deleted', r.deleted, 'file(s)');
+    } catch (err) {
+      console.error('[uploads] orphan sweep error', err.message);
+    }
+  };
+  const sweepTimer = setInterval(sweepTick, 60 * 60 * 1000);
+  // Both timers must be clearable together (tests call startEscalationScheduler
+  // via index.js only; keep one handle).
+  timer.unref?.();
+  sweepTimer.unref?.();
+  return timer;
 }
 
 export { ageWorkingDays, addWorkingDays, istAtHour };

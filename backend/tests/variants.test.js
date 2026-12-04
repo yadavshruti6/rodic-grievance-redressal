@@ -12,6 +12,7 @@ import {
   initialLevelFor,
   reopenPolicy,
   resolveOfficer,
+  resolveOfficerOn,
   slaMode,
   HIGH_VALUE_THRESHOLD,
   VARIANT_DEFINITIONS,
@@ -65,6 +66,15 @@ describe('variant configuration (all inactive by default)', () => {
   it('variant D: resolveOfficer returns the rostered officer until a leave table exists', () => {
     setActiveVariant('D');
     assert.deepEqual(resolveOfficer(7), { officerId: 7, rosteredOfficerId: 7, alternateOfficerId: null });
+  });
+
+  it('variant D: resolveOfficerOn returns the rostered officer without a DB lookup while D is inactive', async () => {
+    const throwingClient = {
+      query: () => { throw new Error('leave table must not be queried while D is inactive'); },
+    };
+    assert.deepEqual(
+      await resolveOfficerOn(throwingClient, 42, '2026-12-04'),
+      { officerId: 42, rosteredOfficerId: 42, alternateOfficerId: null });
   });
 
   it('rejects unknown variant codes', () => {

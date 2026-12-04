@@ -177,3 +177,72 @@ export function buildGrievanceQuery({ status, category, level, packageId, q, bre
   if (pageSize != null) params.set('page_size', String(pageSize));
   return params.toString();
 }
+
+/**
+ * UI polish (3 Dec 2026) — monthly trend buckets, computed client-side
+ * from the grievance list (real rows only, never invented):
+ * `raised` counts submitted_at, `resolved` counts resolved_at (or
+ * closed_at when there is no resolution timestamp), `l1/l2/l3` split the
+ * raised cases by their CURRENT level. Buckets are IST calendar months,
+ * oldest → newest, ending in the current month. Rows outside the window
+ * are ignored — the caller says so in the chart caption when the list
+ * was capped by pagination.
+ */
+export function monthlyTrend(rows, months = 6, now = new Date()) {
+  const out = [];
+  for (let i = months - 1; i >= 0; i--) {
+    const d = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - i, 1));
+    const key = `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}`;
+    const label = d.toLocaleDateString('en-IN', { month: 'short', timeZone: 'UTC' });
+    out.push({ key, label, raised: 0, resolved: 0, l1: 0, l2: 0, l3: 0 });
+  }
+  const byKey = new Map(out.map((m) => [m.key, m]));
+  const keyOf = (iso) => {
+    if (!iso) return null;
+    const dt = new Date(iso);
+    if (Number.isNaN(dt.getTime())) return null;
+    return new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Asia/Kolkata', year: 'numeric', month: '2-digit',
+    }).format(dt).slice(0, 7);
+  };
+  for (const r of rows || []) {
+    const rk = keyOf(r.submitted_at);
+    if (rk && byKey.has(rk)) {
+      const m = byKey.get(rk);
+      m.raised += 1;
+      if (r.level === 1) m.l1 += 1;
+      else if (r.level === 2) m.l2 += 1;
+      else if (r.level === 3) m.l3 += 1;
+    }
+    const dk = keyOf(r.resolved_at || r.closed_at);
+    if (dk && byKey.has(dk)) byKey.get(dk).resolved += 1;
+  }
+  return out;
+}
+
+/** SLA compliance % from the per-officer breach table: handled cases
+ * that were NOT breached, over all handled cases. null when nothing
+ * has been handled yet (no denominator — never show a fake 100%). */
+export function slaCompliance(breachPerOfficer) {
+  const handled = (breachPerOfficer || []).reduce((s, o) => s + (o.handled || 0), 0);
+  const breached = (breachPerOfficer || []).reduce((s, o) => s + (o.breached || 0), 0);
+  if (!handled) return null;
+  return Math.round((100 * (handled - breached)) / handled);
+}
+
+/** Relative time for notification/activity feeds ("2 min ago", "3 h ago",
+ * "5 d ago"). Falls back to the IST day for anything older than 30 days. */
+export function fmtRelative(iso, now = new Date()) {
+  if (!iso) return '—';
+  const then = new Date(iso);
+  if (Number.isNaN(then.getTime())) return '—';
+  const secs = Math.max(0, Math.floor((now.getTime() - then.getTime()) / 1000));
+  if (secs < 60) return 'just now';
+  const mins = Math.floor(secs / 60);
+  if (mins < 60) return `${mins} min ago`;
+  const hours = Math.floor(mins / 60);
+  if (hours < 24) return `${hours} h ago`;
+  const days = Math.floor(hours / 24);
+  if (days < 30) return `${days} d ago`;
+  return fmtDay(iso);
+}

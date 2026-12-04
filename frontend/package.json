@@ -1,5 +1,8 @@
 {
   "dependencies": {
+    "@fontsource/inter": "^5.3.0",
+    "@fontsource/plus-jakarta-sans": "^5.3.0",
+    "lucide-react": "^1.86.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1"
   },
@@ -14,7 +17,7 @@
     "build": "vite build",
     "dev": "vite --host 0.0.0.0 --port 5173",
     "preview": "vite preview --host 0.0.0.0 --port 4173",
-    "test": "node --test src/api.test.js src/router.test.js src/theme.test.js src/delete-confirm.test.js"
+    "test": "node --test src/api.test.js src/router.test.js src/theme.test.js src/delete-confirm.test.js src/demo.test.js"
   },
   "type": "module",
   "version": "1.0.0"

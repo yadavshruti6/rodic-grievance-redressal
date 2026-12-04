@@ -177,3 +177,50 @@ describe('buildGrievanceQuery (fix pass 7)', () => {
     );
   });
 });
+
+describe('monthlyTrend + slaCompliance (UI polish, 3 Dec 2026)', () => {
+  it('buckets raised/resolved by IST month, oldest to newest', async () => {
+    const { monthlyTrend } = await import('./api.js');
+    const now = new Date('2026-12-03T10:00:00+05:30');
+    const rows = [
+      { submitted_at: '2026-12-01T04:00:00.000Z', resolved_at: null, closed_at: null, level: 1 },
+      { submitted_at: '2026-11-15T04:00:00.000Z', resolved_at: '2026-12-02T04:00:00.000Z', closed_at: null, level: 2 },
+      { submitted_at: '2026-06-01T04:00:00.000Z', resolved_at: null, closed_at: null, level: 3 }, // outside a 6-month window ending Dec
+    ];
+    const trend = monthlyTrend(rows, 6, now);
+    assert.equal(trend.length, 6);
+    assert.deepEqual(trend.map((m) => m.label), ['Jul', 'Aug', 'Sept', 'Oct', 'Nov', 'Dec']);
+    const dec = trend[5];
+    assert.equal(dec.raised, 1);
+    assert.equal(dec.resolved, 1); // November case resolved in December
+    assert.equal(dec.l1, 1);
+    const nov = trend[4];
+    assert.equal(nov.raised, 1);
+    assert.equal(nov.l2, 1);
+    assert.equal(nov.resolved, 0);
+  });
+
+  it('slaCompliance is null with no handled cases, else handled-minus-breached', async () => {
+    const { slaCompliance } = await import('./api.js');
+    assert.equal(slaCompliance([]), null);
+    assert.equal(slaCompliance([{ handled: 0, breached: 0 }]), null);
+    assert.equal(slaCompliance([{ handled: 8, breached: 1 }]), 88);
+    assert.equal(slaCompliance([
+      { handled: 2, breached: 0 }, { handled: 2, breached: 1 },
+    ]), 75);
+  });
+});
+
+describe('fmtRelative (mockup notification timestamps)', () => {
+  it('renders just now / minutes / hours / days, then the IST day', async () => {
+    const { fmtRelative } = await import('./api.js');
+    const now = new Date('2026-12-03T10:00:00+05:30');
+    assert.equal(fmtRelative('2026-12-03T09:59:30+05:30', now), 'just now');
+    assert.equal(fmtRelative('2026-12-03T09:55:00+05:30', now), '5 min ago');
+    assert.equal(fmtRelative('2026-12-03T08:00:00+05:30', now), '2 h ago');
+    assert.equal(fmtRelative('2026-11-30T10:00:00+05:30', now), '3 d ago');
+    assert.equal(fmtRelative('2026-10-01T10:00:00+05:30', now), '1/10/2026');
+    assert.equal(fmtRelative(null, now), '—');
+    assert.equal(fmtRelative('not-a-date', now), '—');
+  });
+});

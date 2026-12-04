@@ -95,7 +95,7 @@ async function main() {
     await client.query('BEGIN');
     await client.query(`TRUNCATE notifications, audit_log, escalations, attachments,
       notes, grievances, routing_rules, holidays, sessions, users, packages,
-      companies, settings RESTART IDENTITY CASCADE`);
+      companies, settings, leave RESTART IDENTITY CASCADE`);
     await client.query("SELECT setval('grievance_seq', 8)");
 
     // ---- companies & users
@@ -130,6 +130,14 @@ async function main() {
     await mkUser('Rohan Shakti', 'rohan@shakti.demo', 'contractor', 'Shakti Constructions Pvt Ltd');
     await mkUser('Kavita Narmada', 'kavita@narmada.demo', 'contractor', 'Narmada Infra Ltd');
     await mkUser('Imran Vindhya', 'imran@vindhya.demo', 'contractor', 'Vindhya Roadways LLP');
+
+    // Variant D sample (inactive by default — only applies when D is on):
+    // Rajesh Kumar (L1) on leave 2026-12-14 -> 2026-12-18, alternate Meera Nair (L1).
+    await client.query(
+      `INSERT INTO leave (officer_id, alternate_id, from_date, to_date, created_by)
+       VALUES ($1, $2, '2026-12-14', '2026-12-18', $3)`,
+      [users['rajesh@rodic.demo'], users['meera@rodic.demo'], users['admin@rodic.demo']]
+    );
 
     // ---- packages
     const pkgIds = {};

@@ -1,7 +1,14 @@
 import { useEffect, useState, useCallback, useRef } from 'react';
+import {
+  MessageSquare, Paperclip, ScrollText, X, TrendingUp, CheckCircle2,
+  Pause, Play, FilePlus2, Star, AlertTriangle, Lock,
+} from 'lucide-react';
 import { api, cachedApi, invalidateCache, getToken, apiUrl, fmtDate, fmtDay, fmtValue } from '../api.js';
 import { isNumericId } from '../router.js';
-import { Spinner, EmptyState, StatusBadge, LevelBadge, CategoryLabel, SlaCountdown } from '../components.jsx';
+import {
+  Spinner, EmptyState, StatusBadge, LevelBadge, CategoryLabel, SlaCountdown, ProgressBar,
+  SlaVisual, EscalationJourney, AttachmentCards, ActivityTimeline,
+} from '../components.jsx';
 
 const ACTION_LABELS = {
   Acknowledged: 'Acknowledge',
@@ -80,6 +87,31 @@ export default function GrievanceDetail({ user, id, onBack, onOpen, onNotFound }
   const [fileInternal, setFileInternal] = useState(false);
   const [rating, setRating] = useState(0);
   const [ratingComment, setRatingComment] = useState('');
+  // Image attachment preview (modal) — fetched with the auth token,
+  // shown only for image files the viewer is allowed to download.
+  const [preview, setPreview] = useState(null); // { url, name } | null
+  const [previewBusy, setPreviewBusy] = useState(false);
+  const isImageFile = (name) => /\.(png|jpe?g|gif|webp)$/i.test(name || '');
+  const previewFile = async (att) => {
+    setPreviewBusy(true);
+    setError('');
+    try {
+      const res = await fetch(apiUrl(`/api/grievances/attachments/${att.id}/download`), {
+        headers: { Authorization: `Bearer ${getToken()}` },
+      });
+      if (!res.ok) throw new Error(`Preview failed (${res.status})`);
+      const blob = await res.blob();
+      setPreview({ url: URL.createObjectURL(blob), name: att.filename });
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setPreviewBusy(false);
+    }
+  };
+  const closePreview = () => {
+    if (preview?.url) URL.revokeObjectURL(preview.url);
+    setPreview(null);
+  };
 
   const isContractor = user.role === 'contractor';
   const isOfficer = user.role.startsWith('officer') || user.role === 'admin';
@@ -259,7 +291,11 @@ export default function GrievanceDetail({ user, id, onBack, onOpen, onNotFound }
         method: 'POST',
         body: { rating, comment: ratingComment.trim() || undefined },
       });
-      setG(updated);
+      // The satisfaction endpoint returns a bare grievance row (no
+      // attachments array); merge into the loaded grievance instead of
+      // replacing it, or the Attachments section crashes on
+      // g.attachments.length (whitescreen after rating).
+      setG((prev) => ({ ...prev, ...updated, attachments: prev.attachments }));
       invalidateCache(`/api/grievances/${numericId}`);
       setNotice('Thank you — your rating was recorded.');
     } catch (err) {
@@ -284,24 +320,50 @@ export default function GrievanceDetail({ user, id, onBack, onOpen, onNotFound }
   const currentlyPaused = !!g.pause_start_date || !!g.paused_at;
   const flowIdx = FLOW.indexOf(g.status === 'Reopened' ? 'Under review' : g.status);
   const isResolved = g.status === 'Resolved';
+  // SLA used %: age ÷ (age + working days left), from server fields.
+  const slaUsed = (typeof g.age_working_days === 'number' && typeof g.sla_working_days_remaining === 'number'
+    && (g.age_working_days + g.sla_working_days_remaining) > 0)
+    ? Math.round((100 * g.age_working_days) / (g.age_working_days + g.sla_working_days_remaining))
+    : null;
+  // Pause / resume history, read from the audit trail (the SLA clock
+  // pauses while a case awaits a contractor reply).
+  const pauseRows = audit.filter((a) => /pause|resume/i.test(`${a.action || ''} ${a.field || ''}`));
 
-  // Redesign, 3 Dec 2026: escalation timeline L1 → L2 → L3, read from
-  // the audit trail. Escalation rows carry action 'escalate' with
-  // field 'level' (old → new); a level with no escalation row was
-  // reached at submission (L1) or has not been reached yet.
-  const escalations = audit.filter((a) => a.action === 'escalate' && a.field === 'level');
-  const escStep = (lvl) => {
-    const row = escalations.find((a) => Number(a.new_value) === lvl);
-    if (row) return { state: 'done', when: row.created_at, by: row.actor_name };
-    if (g.level === lvl) return { state: 'current', when: null, by: g.current_officer_name };
-    if (g.level > lvl) return { state: 'done', when: null, by: null };
-    return { state: 'todo', when: null, by: null };
-  };
-  const escLevels = [
-    { lvl: 1, name: 'Level 1 — Project Officer' },
-    { lvl: 2, name: 'Level 2 — Project Director' },
-    { lvl: 3, name: 'Level 3 — Chief Engineer' },
-  ];
+  // Audit trail as a vertical timeline (icon per event kind). Raw ISO
+  // values are formatted as IST (defect 6, 1 Dec 2026).
+  const auditItems = audit.map((a) => {
+    const text = `${a.action || ''} ${a.field || ''}`;
+    const kind = a.action === 'escalate' ? { icon: <TrendingUp size={15} />, tone: 'amber' }
+      : /resume/i.test(text) ? { icon: <Play size={15} />, tone: 'green' }
+      : /pause/i.test(text) ? { icon: <Pause size={15} />, tone: 'amber' }
+      : /breach/i.test(text) ? { icon: <AlertTriangle size={15} />, tone: 'red' }
+      : /resolved|closed/i.test(text) ? { icon: <CheckCircle2 size={15} />, tone: 'green' }
+      : /satisfaction|rating/i.test(text) ? { icon: <Star size={15} />, tone: 'amber' }
+      : /created/i.test(text) ? { icon: <FilePlus2 size={15} />, tone: 'orange' }
+      : { icon: <ScrollText size={15} />, tone: 'orange' };
+    return {
+      id: a.id,
+      icon: kind.icon,
+      tone: kind.tone,
+      title: (
+        <>
+          <strong>{a.action.replace(/_/g, ' ')}</strong>
+          {a.field ? ` — ${a.field}` : ''}
+          {a.old_value || a.new_value ? (
+            <>: <code>{fmtValue(a.old_value)}</code> → <code>{fmtValue(a.new_value)}</code></>
+          ) : null}
+        </>
+      ),
+      time: `${a.actor_name || 'System'} · ${fmtDate(a.created_at)}`,
+    };
+  });
+
+  // Notes split: public notes are the contractor communication
+  // timeline; internal notes live in their own officers-only panel.
+  // The backend strips internal notes for contractors, so they can
+  // never see this panel's content even if it rendered.
+  const publicNotes = (g.notes || []).filter((n) => !n.is_internal);
+  const internalNotes = (g.notes || []).filter((n) => n.is_internal);
 
   return (
     <>
@@ -322,11 +384,28 @@ export default function GrievanceDetail({ user, id, onBack, onOpen, onNotFound }
         </div>
       </div>
 
+      {/* Mockup pattern: Details / Timeline / Attachments / Notes tabs.
+          The sections stay on one page (nothing is hidden); a tab scrolls
+          to its section, so deep content is one click away. */}
+      <div className="tabs" role="tablist" aria-label="Grievance sections">
+        {[
+          ['sec-details', 'Details'],
+          ['sec-timeline', 'Timeline'],
+          ['sec-attachments', 'Attachments'],
+          ['sec-notes', isContractor ? 'Notes' : 'Internal notes'],
+        ].map(([id, label]) => (
+          <button key={id} role="tab" type="button"
+            onClick={() => document.getElementById(id)?.scrollIntoView({ behavior: 'smooth', block: 'start' })}>
+            {label}
+          </button>
+        ))}
+      </div>
+
       {notice && <div className="ok" role="status">{notice}</div>}
       {error && <div className="err" role="alert">{error}</div>}
 
       {/* status flow stepper */}
-      <div className="card" style={{ padding: '14px 20px' }}>
+      <div className="card" id="sec-details" style={{ padding: '14px 20px' }}>
         <div className="stepper">
           {FLOW.map((step, i) => (
             <span key={step} className="step">
@@ -356,6 +435,12 @@ export default function GrievanceDetail({ user, id, onBack, onOpen, onNotFound }
                 ? 'Resolved — no live deadline.'
                 : 'Working days, on the SLA calendar (weekends and holidays skipped).'}
           </div>
+          {slaUsed != null && g.status !== 'Resolved' && g.status !== 'Closed' && (
+            <div style={{ marginTop: 10, minWidth: 220 }}>
+              <ProgressBar value={slaUsed} tone={g.breached ? 'red' : slaUsed >= 80 ? 'red' : slaUsed >= 55 ? 'amber' : 'green'} showPct />
+              <div className="muted" style={{ marginTop: 4 }}>{slaUsed}% of the resolve window used</div>
+            </div>
+          )}
         </div>
         <div className="deadlines">
           <div className="d"><span>Original deadline</span><b>{fmtDay(g.original_resolve_deadline)}</b></div>
@@ -364,28 +449,21 @@ export default function GrievanceDetail({ user, id, onBack, onOpen, onNotFound }
         </div>
       </div>
 
-      {/* Redesign, 3 Dec 2026: escalation timeline L1 → L2 → L3. */}
+      {/* Escalation journey L1 → L2 → L3 → Breached, with the assigned
+          officer, escalation history and the deadline at each level. */}
       <div className="card">
-        <h2>Escalation timeline</h2>
+        <h2>Escalation journey</h2>
         <p className="sub">Automatic escalation when a deadline passes — each level gets a fresh 5-working-day resolve window.</p>
-        <div className="esc-steps">
-          {escLevels.map(({ lvl, name }) => {
-            const s = escStep(lvl);
-            return (
-              <div key={lvl} className={`esc-step ${s.state === 'done' ? 'done' : s.state === 'current' ? 'current' : ''} ${s.state === 'current' && g.breached ? 'breached' : ''}`}>
-                <span className="dot" aria-hidden="true">{s.state === 'done' ? '✓' : `L${lvl}`}</span>
-                <b>{name}</b>
-                <span>
-                  {s.state === 'done'
-                    ? `Escalated${s.when ? ` · ${fmtDate(s.when)}` : ''}${s.by ? ` · ${s.by}` : ''}`
-                    : s.state === 'current'
-                      ? `Current level${s.by ? ` · ${s.by}` : ''}`
-                      : 'Not reached yet'}
-                </span>
-              </div>
-            );
-          })}
-        </div>
+        <EscalationJourney g={g} audit={audit} />
+      </div>
+
+      {/* SLA visualisation: original vs current deadline, remaining
+          working days, progress, paused-clock indicator and the
+          working-day calendar. */}
+      <div className="card">
+        <h2>SLA visualisation</h2>
+        <p className="sub">Working days in IST. Sundays, 2nd &amp; 4th Saturdays and holidays are skipped; time awaiting a contractor reply does not count.</p>
+        <SlaVisual g={g} />
       </div>
 
       <div className="grid-2">
@@ -400,6 +478,11 @@ export default function GrievanceDetail({ user, id, onBack, onOpen, onNotFound }
             <dt>Resolve by (current)</dt><dd><strong>{fmtDate(g.resolve_deadline)}</strong></dd>
             <dt>Resolve by (original)</dt><dd>{fmtDate(g.original_resolve_deadline)}{moved ? (pausedDays > 0 ? ` · moved by ${pausedDays} paused working day(s)` : ' · moved — deadline was reset (e.g. reopened), not by a pause') : ''}</dd>
             <dt>Clock paused</dt><dd>{currentlyPaused ? `Paused now — clock paused since ${fmtDay(g.pause_start_date)}${pausedDays > 0 ? ` (${pausedDays} working day(s) paused in total)` : ''}` : pausedDays > 0 ? `${pausedDays} working day(s) while awaiting contractor` : 'Never paused'}</dd>
+            <dt>Pause history</dt><dd>
+              {pauseRows.length === 0
+                ? 'No pause / resume events recorded.'
+                : pauseRows.map((a) => `${a.action.replace(/_/g, ' ')} — ${fmtDate(a.created_at)}${a.actor_name ? ` · ${a.actor_name}` : ''}`).join(' · ')}
+            </dd>
             <dt>Age</dt><dd>{g.age_working_days != null ? `${g.age_working_days} working days` : '—'}</dd>
             <dt>Current officer</dt><dd>{g.current_officer_name || '—'}</dd>
             {g.amount_involved != null && (<><dt>Amount involved</dt><dd>₹{Number(g.amount_involved).toLocaleString('en-IN')}</dd></>)}
@@ -419,8 +502,8 @@ export default function GrievanceDetail({ user, id, onBack, onOpen, onNotFound }
               <textarea id="reason" value={reason} onChange={(e) => setReason(e.target.value)}
                 placeholder={g.allowed_transitions.includes('Resolved') ? 'Explain how this was resolved…' : 'Add a short reason for this change…'} />
               <div className="btn-row">
-                {g.allowed_transitions.map((to) => (
-                  <button key={to} className="btn" disabled={busy} onClick={() => doStatus(to)}>
+                {g.allowed_transitions.map((to, i) => (
+                  <button key={to} className={i === 0 ? 'btn' : 'btn ghost'} disabled={busy} onClick={() => doStatus(to)}>
                     {actionLabel(to, g.status, user.role)}
                   </button>
                 ))}
@@ -470,28 +553,29 @@ export default function GrievanceDetail({ user, id, onBack, onOpen, onNotFound }
       </div>
 
       <div className="grid-2">
-        <div className="card">
+        <div className="card" id="sec-notes">
           {/* Defect 14: every note is now badged Internal or Public, and the
               heading names the distinction — previously only internal notes
               carried a badge, so a public note (e.g. on GRV-2026-0002) showed
               no badge at all and its visibility was ambiguous.
               Defect 3 (1 Dec 2026): contractors only ever see public notes,
-              so the heading must not say "internal & public" to them. */}
-          <h2>{isContractor ? 'Notes & discussion — public notes only' : 'Notes & discussion — internal & public'}</h2>
+              so the heading must not say "internal & public" to them.
+              Polish pass 2: public notes are the contractor communication
+              timeline; internal notes live in their own officers-only
+              panel below (never rendered for contractors). */}
+          <h2>{isContractor ? 'Notes & discussion — public notes only' : 'Contractor communication — public notes'}</h2>
           <p className="sub">
             {isContractor
               ? 'You see only public notes. Internal notes and files are never shown to contractors.'
-              : 'Every note is labelled: “Internal” notes are hidden from the contractor, “Public” notes are visible to them.'}
+              : 'Public notes are visible to the contractor — this is the shared communication timeline.'}
           </p>
-          {g.notes.length === 0 && <EmptyState icon="💬" title="No notes yet" text="Add the first note below." />}
-          {g.notes.map((n) => (
-            <div key={n.id} className={`note${n.is_internal ? ' internal' : ''}`}>
+          {publicNotes.length === 0 && <EmptyState icon={<MessageSquare size={34} />} title="No public notes yet" text="Add the first note below." />}
+          {publicNotes.map((n) => (
+            <div key={n.id} className="note">
               <div className="meta">
                 <strong>{n.author_name}</strong>
                 <span>{fmtDate(n.created_at)}</span>
-                {n.is_internal
-                  ? <span className="badge b-internal">Internal — officers only</span>
-                  : <span className="badge b-public">Public — visible to contractor</span>}
+                <span className="badge b-public">Public — visible to contractor</span>
               </div>
               <div style={{ whiteSpace: 'pre-wrap' }}>{n.body}</div>
             </div>
@@ -511,25 +595,15 @@ export default function GrievanceDetail({ user, id, onBack, onOpen, onNotFound }
           </form>
         </div>
 
-        <div className="card">
+        <div className="card" id="sec-attachments">
           <h2>Attachments</h2>
           <p className="sub">
             {isContractor
               ? 'Only files shared with you are listed. Internal files are never listed or downloadable.'
               : 'Internal files are hidden from contractors — even with a direct download link.'}
           </p>
-          {g.attachments.length === 0 && <EmptyState icon="📎" title="No attachments" text="Upload supporting documents below." />}
-          <ul style={{ listStyle: 'none', margin: 0, padding: 0 }}>
-            {g.attachments.map((a) => (
-              <li key={a.id} style={{ display: 'flex', justifyContent: 'space-between', gap: 10, padding: '9px 0', borderBottom: '1px solid var(--line-soft)', fontSize: 14 }}>
-                <span>
-                  {a.is_internal && <span className="badge b-internal">Internal</span>} {a.filename}
-                  <br /><span className="muted">{(a.size_bytes / 1024).toFixed(1)} KB · {fmtDate(a.created_at)}</span>
-                </span>
-                <button className="btn ghost small" onClick={() => download(a)}>Download</button>
-              </li>
-            ))}
-          </ul>
+          {g.attachments.length === 0 && <EmptyState icon={<Paperclip size={34} />} title="No attachments" text="Upload supporting documents below." />}
+          <AttachmentCards attachments={g.attachments} onPreview={previewFile} onDownload={download} isImageFile={isImageFile} previewBusy={previewBusy} />
           <form onSubmit={uploadFile}>
             <label htmlFor="file">Upload a file (max 25 MB)</label>
             <input id="file" type="file" onChange={(e) => setFile(e.target.files?.[0] || null)} />
@@ -546,29 +620,50 @@ export default function GrievanceDetail({ user, id, onBack, onOpen, onNotFound }
         </div>
       </div>
 
-      <div className="card">
+      {/* Internal notes — officers only. The backend strips internal
+          notes for contractors, so this panel's content can never reach
+          a contractor view; the panel itself does not render for them. */}
+      {isOfficer && (
+        <div className="card internal-panel">
+          <h3><Lock size={14} style={{ verticalAlign: '-2px', marginRight: 6 }} aria-hidden="true" />Internal notes — officers only</h3>
+          <p className="sub">Hidden from the contractor, even with a direct link. Use this for internal coordination.</p>
+          {internalNotes.length === 0
+            ? <p className="muted" style={{ margin: 0 }}>No internal notes yet — tick “Internal note” when adding a note above.</p>
+            : internalNotes.map((n) => (
+              <div key={n.id} className="note internal">
+                <div className="meta">
+                  <strong>{n.author_name}</strong>
+                  <span>{fmtDate(n.created_at)}</span>
+                  <span className="badge b-internal">Internal — officers only</span>
+                </div>
+                <div style={{ whiteSpace: 'pre-wrap' }}>{n.body}</div>
+              </div>
+            ))}
+        </div>
+      )}
+
+      <div className="card" id="sec-timeline">
         <h2>Audit trail</h2>
         <p className="sub">Every change, who made it and when. This record is append-only — the database blocks edits and deletes.</p>
         {audit.length === 0 ? (
-          <EmptyState icon="📜" title="No audit entries" text="Actions on this grievance will appear here." />
+          <EmptyState icon={<ScrollText size={34} />} title="No audit entries" text="Actions on this grievance will appear here." />
         ) : (
-          <ul className="timeline">
-            {audit.map((a) => (
-              <li key={a.id}>
-                <strong>{a.action.replace(/_/g, ' ')}</strong>
-                {a.field ? ` — ${a.field}` : ''}
-                {a.old_value || a.new_value ? (
-                  // Defect 6 (1 Dec 2026): audit values are stored as raw
-                  // ISO strings; format them as IST dates on screen instead
-                  // of showing "2026-12-03T12:30:00.000Z" to users.
-                  <>: <code>{fmtValue(a.old_value)}</code> → <code>{fmtValue(a.new_value)}</code></>
-                ) : null}
-                <div className="t">{a.actor_name || 'System'} · {fmtDate(a.created_at)}</div>
-              </li>
-            ))}
-          </ul>
+          <ActivityTimeline items={auditItems} />
         )}
       </div>
+
+      {preview && (
+        <div className="modal-backdrop" onClick={closePreview}>
+          <div className="modal" role="dialog" aria-modal="true" aria-label={`Preview of ${preview.name}`}
+            onClick={(e) => e.stopPropagation()} style={{ maxWidth: 640 }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, marginBottom: 12 }}>
+              <h3 style={{ margin: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{preview.name}</h3>
+              <button className="icon-btn" onClick={closePreview} aria-label="Close preview"><X /></button>
+            </div>
+            <img src={preview.url} alt={preview.name} style={{ width: '100%', borderRadius: 10, display: 'block' }} />
+          </div>
+        </div>
+      )}
     </>
   );
 }

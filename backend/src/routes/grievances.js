@@ -9,6 +9,14 @@ import { getNow } from '../clock.js';
 import { requireAuth, publicUser } from '../auth.js';
 import { notify } from '../services/notifications.js';
 import { findDuplicates, DUPLICATE_WINDOW_DAYS } from '../services/duplicates.js';
+import { isIntString, isNonEmptyString, maxLength } from '../validate.js';
+import {
+  MAX_ATTACHMENTS_PER_GRIEVANCE,
+  MAX_ATTACHMENT_BYTES_PER_GRIEVANCE,
+  attachmentFileFilter,
+  sanitizeFilename,
+  validateAttachmentFile,
+} from '../attachments.js';
 import {
   AUTO_CLOSE_DAYS,
   REOPEN_WINDOW_DAYS,
@@ -16,9 +24,11 @@ import {
   allowedTargets,
   canTransition,
   initialDeadlines,
+  pausedWorkingHours,
   shiftDeadline,
+  shiftDeadlineHours,
 } from '../services/sla.js';
-import { initialLevelFor, reopenPolicy } from '../variants.js';
+import { initialLevelFor, reopenPolicy, resolveOfficerOn, slaMode } from '../variants.js';
 import {
   computeDeadline,
   formatIST,
@@ -38,7 +48,69 @@ fs.mkdirSync(UPLOAD_DIR, { recursive: true });
 const upload = multer({
   dest: UPLOAD_DIR,
   limits: { fileSize: 25 * 1024 * 1024 },
+  // M-4: extension + declared MIME are checked before anything reaches
+  // disk; content (magic bytes) is verified by validateAttachmentFile
+  // after the upload, before the row is written.
+  fileFilter: attachmentFileFilter,
 });
+
+/**
+ * M-6: multer errors must not reach the generic 500 handler. A file over
+ * the 25 MB limit is a 413; other upload errors (e.g. a truncated
+ * multipart body) are a 400. A partial file left on disk by a failed
+ * upload is removed.
+ */
+function uploadSingle(req, res, next) {
+  upload.single('file')(req, res, (err) => {
+    if (!err) return next();
+    if (req.file?.path) {
+      try { fs.unlinkSync(req.file.path); } catch { /* already gone */ }
+    }
+    if (err.code === 'LIMIT_FILE_SIZE') {
+      return res.status(413).json({ error: 'File is too large (maximum 25 MB)' });
+    }
+    // M-4: the fileFilter rejects disallowed types with status 400.
+    if (err.status === 400) {
+      return res.status(400).json({ error: err.message });
+    }
+    if (err instanceof multer.MulterError) {
+      return res.status(400).json({ error: err.message });
+    }
+    return next(err);
+  });
+}
+
+/** M-5: remove an uploaded file without ever turning a failure into a 500. */
+function removeUpload(file) {
+  if (!file?.path) return;
+  try { fs.unlinkSync(file.path); } catch { /* already gone */ }
+}
+
+/**
+ * M-5: authorization BEFORE any file reaches disk. Loads the grievance
+ * and enforces the same scope rules as the handler (contractors: own
+ * company; officers: assigned cases; admin: all) — so an unauthorized
+ * upload is refused with 403/404 and nothing is written. The handler
+ * re-checks the same rules after the upload (defence in depth) and
+ * attaches the loaded grievance to the request for reuse.
+ */
+async function requireAttachmentAccess(req, res, next) {
+  try {
+    const id = await resolveGrievanceId(pool, req.params.id);
+    if (id === null) return res.status(404).json({ error: 'Grievance not found' });
+    const { rows } = await pool.query('SELECT * FROM grievances WHERE id = $1', [id]);
+    const g = rows[0];
+    if (!g) return res.status(404).json({ error: 'Grievance not found' });
+    if (req.user.role === 'contractor' && g.company_id !== req.user.company_id) {
+      return res.status(403).json({ error: 'Not your grievance' });
+    }
+    if (!officerCanAccess(g, req.user) && req.user.role !== 'contractor') {
+      return res.status(403).json({ error: 'This grievance is not assigned to you' });
+    }
+    req.grievance = g;
+    next();
+  } catch (err) { next(err); }
+}
 
 /** Next grievance number, e.g. GRV-2026-0001. */
 async function nextNumber(client, submittedAt) {
@@ -156,10 +228,12 @@ function visibleAudit(rows, viewer) {
 const CONTRACTOR_FIELD_LABELS = {
   status: 'Status',
   level: 'Escalation level',
+  current_officer_id: 'Assigned officer',
   resolve_deadline: 'Resolve deadline',
   ack_deadline: 'Acknowledge deadline',
   breached: 'SLA breach',
   total_paused_working_days: 'Paused working days',
+  total_paused_working_hours: 'Paused working hours',
   note: 'Note',
   'internal note': 'Note',
   attachment: 'Attachment',
@@ -209,7 +283,8 @@ function serialize(g, viewer, now, holidays, notes = [], atts = []) {
     ...g,
     resolve_deadline_changed: deadlineChanged,
     resolve_deadline_moved_by_pause:
-      deadlineChanged && (g.total_paused_working_days || 0) > 0,
+      deadlineChanged && ((g.total_paused_working_days || 0) > 0
+        || (g.total_paused_working_hours || 0) > 0),
     sla_start_date: g.sla_start_date ? toKey(g.sla_start_date) : null,
     pause_start_date: g.pause_start_date ? toKey(g.pause_start_date) : null,
     age_working_days: age,
@@ -251,8 +326,13 @@ router.get('/', requireAuth, async (req, res, next) => {
       params.push(Number(req.query.package_id)); where += ` AND g.package_id = $${params.length}`;
     }
     if (req.query.q) {
-      params.push(`%${req.query.q}%`);
-      where += ` AND (g.subject ILIKE $${params.length} OR g.number ILIKE $${params.length})`;
+      // M-3: escape LIKE wildcards in the search term — without this, a
+      // search for '%' matches every grievance and '_' matches any single
+      // character. Backslash is the escape character (ESCAPE '\').
+      const escaped = String(req.query.q)
+        .replace(/\\/g, '\\\\').replace(/%/g, '\\%').replace(/_/g, '\\_');
+      params.push(`%${escaped}%`);
+      where += ` AND (g.subject ILIKE $${params.length} ESCAPE '\\' OR g.number ILIKE $${params.length} ESCAPE '\\')`;
     }
     // Fix pass 7: breach is a first-class filter — `?breached=true` lists
     // only breached grievances (the list page has a "Breached only"
@@ -353,6 +433,23 @@ router.get('/duplicates', requireAuth, async (req, res, next) => {
     } else {
       return res.status(400).json({ error: 'company_id or contractorId is required' });
     }
+    // H-7: an officer may only probe companies they are actually assigned
+    // to (at least one grievance where they are the L1/L2/L3 or current
+    // officer). Without this, any officer could pass any company_id and
+    // read duplicate subjects/numbers for a company they never serve.
+    // Admins may query any company; contractors are pinned above.
+    if (req.user.role.startsWith('officer_')) {
+      const { rows: assigned } = await pool.query(
+        `SELECT 1 FROM grievances WHERE company_id = $1
+            AND (level1_officer_id = $2 OR level2_officer_id = $2
+              OR level3_officer_id = $2 OR current_officer_id = $2)
+           LIMIT 1`,
+        [companyId, req.user.id]
+      );
+      if (!assigned[0]) {
+        return res.status(403).json({ error: 'Not assigned to this company' });
+      }
+    }
     const now = await getNow(pool);
     const since = new Date(now.getTime() - DUPLICATE_WINDOW_DAYS * 24 * 60 * 60 * 1000);
     const duplicates = await findDuplicates(pool, {
@@ -371,6 +468,21 @@ router.post('/', requireAuth, async (req, res, next) => {
     const { package_id, category, subject, description, amount_involved, related_reference, link_to, confirm_duplicate } = req.body;
     if (!package_id || !category || !subject || !description) {
       return res.status(400).json({ error: 'package_id, category, subject and description are required' });
+    }
+    // M-7: validate inputs here (400) instead of letting the DB reject
+    // them with a 500. package_id/link_to must be integers; subject and
+    // description are length-capped.
+    if (!isIntString(package_id)) {
+      return res.status(400).json({ error: 'package_id must be an integer' });
+    }
+    if (!isNonEmptyString(subject) || !maxLength(subject, 500)) {
+      return res.status(400).json({ error: 'subject must be a non-empty string of at most 500 characters' });
+    }
+    if (!isNonEmptyString(description) || !maxLength(description, 20000)) {
+      return res.status(400).json({ error: 'description must be a non-empty string of at most 20000 characters' });
+    }
+    if (link_to !== undefined && link_to !== null && link_to !== '' && !isIntString(link_to)) {
+      return res.status(400).json({ error: 'link_to must be an integer grievance id' });
     }
     // Validate inputs here (400) instead of letting the DB reject them
     // with a 500: unknown category, unknown package, a non-numeric
@@ -440,15 +552,23 @@ router.post('/', requireAuth, async (req, res, next) => {
           error: 'No routing rule for this category + package. Ask the admin to add one.',
         }) && null;
       }
-      const { slaStart, ack, resolve } = initialDeadlines(now, holidays);
       // VARIANT-DEPENDENT (variant A) — inactive until Rodic confirms
       // A/B/C/D: a grievance over Rs 25 lakh starts at Level 2.
       // initialLevelFor() returns 1 unless variant A is active, so the
       // core path below is unchanged: level 1, L1 officer, ack deadline.
+      // The start level is computed BEFORE the deadlines, so an L2 start
+      // gets the L2 resolve SLA — 5 working days, not L1's 7.
       const startLevel = initialLevelFor(amount_involved);
+      const { slaStart, ack, resolve } = initialDeadlines(now, holidays, startLevel);
       const startOfficerId = startLevel === 2
         ? (rule.level2_officer_id || rule.level1_officer_id)
         : rule.level1_officer_id;
+      // VARIANT-DEPENDENT (variant D) — inactive until Rodic confirms
+      // A/B/C/D: when D is active and the rostered officer is on leave
+      // today, the grievance goes to their named alternate; the rostered
+      // ids stay in the levelN_officer_id snapshot so the history shows
+      // both names. Core: resolved.officerId === startOfficerId.
+      const resolved = await resolveOfficerOn(client, startOfficerId, istDateKey(now));
       const ackDeadline = startLevel === 2 ? null : ack;
       const number = await nextNumber(client, now);
       const { rows: [g] } = await client.query(
@@ -465,15 +585,32 @@ router.post('/', requireAuth, async (req, res, next) => {
          description, amount_involved || null, related_reference || null,
          rule.level1_officer_id, rule.level2_officer_id, rule.level3_officer_id,
          now, slaStart, ackDeadline, resolve, link_to || null,
-         startLevel, startOfficerId]
+         startLevel, resolved.officerId]
       );
       await audit(client, g.id, req.user.id, 'create', 'status', null, 'Submitted');
+      // Variant D: when the case went to a named alternate, the history
+      // must show both names (rostered officer -> alternate).
+      if (resolved.alternateOfficerId) {
+        const { rows: names } = await client.query(
+          'SELECT id, name FROM users WHERE id = ANY($1::int[])',
+          [[resolved.rosteredOfficerId, resolved.alternateOfficerId]]
+        );
+        const rosteredName = names.find((u) => u.id === resolved.rosteredOfficerId)?.name
+          ?? `officer #${resolved.rosteredOfficerId}`;
+        const alternateName = names.find((u) => u.id === resolved.alternateOfficerId)?.name
+          ?? `officer #${resolved.alternateOfficerId}`;
+        await audit(client, g.id, req.user.id, 'route_alternate', 'current_officer_id',
+          `${rosteredName} (rostered)`, `${alternateName} (alternate, on leave cover)`);
+      }
       // Defect 3: previously only the L1 officer was notified. Admins
       // are notified of every new grievance as well. Key is deterministic
       // (gap c): a grievance is created once, so a replayed create can
       // never double-notify.
-      await notify(client, [startOfficerId, ...(await adminIds(client))], g.id, 'created',
-        `New grievance ${number}`, `${subject} — acknowledge within 2 working days.`,
+      await notify(client, [resolved.officerId, ...(await adminIds(client))], g.id, 'created',
+        `New grievance ${number}`,
+        startLevel === 2
+          ? `${subject} — resolve within 5 working days (Level 2).`
+          : `${subject} — acknowledge within 2 working days.`,
         `created:${g.id}`);
       return { grievance: g, duplicates };
     });
@@ -553,6 +690,16 @@ router.get('/export.xlsx', requireAuth, async (req, res, next) => {
     res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
     res.setHeader('Content-Disposition', 'attachment; filename="grievance-register.xlsx"');
     await wb.xlsx.write(res);
+    // M-2: audit the export (scope 'admin': a data-access event, no
+    // single grievance; new_value carries the row count). Best-effort —
+    // a logging failure must not break the download itself.
+    try {
+      await pool.query(
+        `INSERT INTO audit_log (grievance_id, scope, actor_id, action, field, old_value, new_value)
+         VALUES (NULL, 'admin', $1, 'export', 'grievance_register', NULL, $2)`,
+        [req.user.id, String(rows.length)]
+      );
+    } catch (auditErr) { console.error('[api] export audit failed:', auditErr.message); }
     res.end();
   } catch (err) { next(err); }
 });
@@ -657,6 +804,10 @@ router.post('/:id/status', requireAuth, async (req, res, next) => {
   try {
     const { to, reply, reason } = req.body;
     if (!to) return res.status(400).json({ error: 'Target status `to` is required' });
+    // M-7: bound the free-text fields that land in notifications.
+    if (!maxLength(reply, 5000) || !maxLength(reason, 5000)) {
+      return res.status(400).json({ error: 'reply and reason must each be at most 5000 characters' });
+    }
     let replayed = false; // set when an Idempotency-Key replay is served
     const updated = await withTx(async (client) => {
       const now = await getNow(client);
@@ -743,20 +894,41 @@ router.post('/:id/status', requireAuth, async (req, res, next) => {
         params.push(now, istDateKey(now));
       }
       if (from === 'Awaiting contractor' && to === 'Under review') {
-        // Clock resumes: shift deadlines by the working days paused.
-        const pausedDays = workingDaysBetween(g.pause_start_date, istDateKey(now), holidays);
-        if (pausedDays > 0) {
-          const newResolve = shiftDeadline(g.resolve_deadline, pausedDays, holidays);
-          const newAck = g.ack_deadline && !g.acknowledged_at
-            ? shiftDeadline(g.ack_deadline, pausedDays, holidays) : g.ack_deadline;
-          sets.push(`resolve_deadline = $${p++}`, `ack_deadline = $${p++}`,
-            `total_paused_working_days = total_paused_working_days + $${p++}`,
-            'paused_at = NULL', 'pause_start_date = NULL');
-          params.push(newResolve, newAck, pausedDays);
-          await audit(client, g.id, req.user.id, 'clock_resume', 'total_paused_working_days',
-            String(g.total_paused_working_days), String(g.total_paused_working_days + pausedDays));
+        // Clock resumes: shift deadlines by the working time paused.
+        // VARIANT-DEPENDENT (variant B): when B is active the pause is
+        // measured in working hours from the exact pause instant and the
+        // deadlines shift by those hours; otherwise (core) it is
+        // measured in whole working days. Inactive by default.
+        if (slaMode() === 'working-hours') {
+          const pausedHours = pausedWorkingHours(g, now, holidays);
+          if (pausedHours > 0) {
+            const newResolve = shiftDeadlineHours(g.resolve_deadline, pausedHours, holidays);
+            const newAck = g.ack_deadline && !g.acknowledged_at
+              ? shiftDeadlineHours(g.ack_deadline, pausedHours, holidays) : g.ack_deadline;
+            sets.push(`resolve_deadline = $${p++}`, `ack_deadline = $${p++}`,
+              `total_paused_working_hours = total_paused_working_hours + $${p++}`,
+              'paused_at = NULL', 'pause_start_date = NULL');
+            params.push(newResolve, newAck, pausedHours);
+            await audit(client, g.id, req.user.id, 'clock_resume', 'total_paused_working_hours',
+              String(g.total_paused_working_hours || 0), String((g.total_paused_working_hours || 0) + pausedHours));
+          } else {
+            sets.push('paused_at = NULL', 'pause_start_date = NULL');
+          }
         } else {
-          sets.push('paused_at = NULL', 'pause_start_date = NULL');
+          const pausedDays = workingDaysBetween(g.pause_start_date, istDateKey(now), holidays);
+          if (pausedDays > 0) {
+            const newResolve = shiftDeadline(g.resolve_deadline, pausedDays, holidays);
+            const newAck = g.ack_deadline && !g.acknowledged_at
+              ? shiftDeadline(g.ack_deadline, pausedDays, holidays) : g.ack_deadline;
+            sets.push(`resolve_deadline = $${p++}`, `ack_deadline = $${p++}`,
+              `total_paused_working_days = total_paused_working_days + $${p++}`,
+              'paused_at = NULL', 'pause_start_date = NULL');
+            params.push(newResolve, newAck, pausedDays);
+            await audit(client, g.id, req.user.id, 'clock_resume', 'total_paused_working_days',
+              String(g.total_paused_working_days), String(g.total_paused_working_days + pausedDays));
+          } else {
+            sets.push('paused_at = NULL', 'pause_start_date = NULL');
+          }
         }
       }
       if (to === 'Resolved') {
@@ -784,7 +956,12 @@ router.post('/:id/status', requireAuth, async (req, res, next) => {
         // grievance has already been reopened once.
         const policy = reopenPolicy(g);
         if (policy.redirectToLevel3) {
+          // Fresh handling at Level 3: the old L1 acknowledgement no
+          // longer applies (ack_deadline / acknowledged_at are cleared,
+          // exactly as a variant-A grievance starts at L2 with no ack
+          // step); the L3 officer picks the case up from Reopened.
           sets.push('resolved_at = NULL', 'resolved_reply = NULL',
+            'ack_deadline = NULL', 'acknowledged_at = NULL',
             'reopened_count = reopened_count + 1',
             'level = 3', `current_officer_id = $${p++}`, `resolve_deadline = $${p++}`);
           params.push(g.level3_officer_id,
@@ -795,8 +972,9 @@ router.post('/:id/status', requireAuth, async (req, res, next) => {
           sets.push('resolved_at = NULL', 'resolved_reply = NULL',
             'reopened_count = reopened_count + 1',
             `resolve_deadline = $${p++}`);
-          // Fresh 7-working-day resolve window from the reopen date.
-          const { resolve } = initialDeadlines(now, holidays);
+          // Fresh resolve window from the reopen date, per the SLA table
+          // for the grievance's current level (7 wd at L1, 5 wd at L2/L3).
+          const { resolve } = initialDeadlines(now, holidays, g.level);
           params.push(resolve);
           await audit(client, g.id, req.user.id, 'reopen', 'status', 'Resolved', 'Reopened');
         }
@@ -890,7 +1068,10 @@ router.post('/:id/satisfaction', requireAuth, async (req, res, next) => {
 router.post('/:id/notes', requireAuth, async (req, res, next) => {
   try {
     const { body, is_internal } = req.body;
-    if (!body) return res.status(400).json({ error: 'Note body is required' });
+    // M-7: a note body must be a string of at most 10,000 characters.
+    if (!isNonEmptyString(body) || !maxLength(body, 10000)) {
+      return res.status(400).json({ error: 'Note body must be a non-empty string of at most 10000 characters' });
+    }
     if (is_internal && req.user.role === 'contractor') {
       return res.status(403).json({ error: 'Contractors cannot add internal notes' });
     }
@@ -924,33 +1105,52 @@ router.post('/:id/notes', requireAuth, async (req, res, next) => {
 });
 
 // ------------------------------------------------------------ attachments
-router.post('/:id/attachments', requireAuth, upload.single('file'), async (req, res, next) => {
+router.post('/:id/attachments', requireAuth, requireAttachmentAccess, uploadSingle, async (req, res, next) => {
   try {
     if (!req.file) return res.status(400).json({ error: 'No file uploaded' });
     const isInternal = req.body.is_internal === 'true' || req.body.is_internal === true;
     if (isInternal && req.user.role === 'contractor') {
-      fs.unlinkSync(req.file.path);
+      removeUpload(req.file);
       return res.status(403).json({ error: 'Contractors cannot add internal attachments' });
     }
-    const id = await resolveGrievanceId(pool, req.params.id);
-    if (id === null) { fs.unlinkSync(req.file.path); return res.status(404).json({ error: 'Grievance not found' }); }
-    const { rows } = await pool.query('SELECT * FROM grievances WHERE id = $1', [id]);
-    const g = rows[0];
-    if (!g) { fs.unlinkSync(req.file.path); return res.status(404).json({ error: 'Grievance not found' }); }
-    if (req.user.role === 'contractor' && g.company_id !== req.user.company_id) {
-      fs.unlinkSync(req.file.path);
-      return res.status(403).json({ error: 'Not your grievance' });
+    // L-7: reject an over-long filename outright (400); sanitizeFilename
+    // below still strips control characters from names that pass.
+    if (req.file.originalname.length > 255) {
+      removeUpload(req.file);
+      return res.status(400).json({ error: 'Filename must be at most 255 characters' });
     }
-    // Officers may only attach files to grievances assigned to them or
-    // handled by them at an earlier level (same rule as reads).
-    if (!officerCanAccess(g, req.user) && req.user.role !== 'contractor') {
-      fs.unlinkSync(req.file.path);
-      return res.status(403).json({ error: 'This grievance is not assigned to you' });
+    const filename = sanitizeFilename(req.file.originalname);
+    if (!filename) {
+      removeUpload(req.file);
+      return res.status(400).json({ error: 'Invalid filename' });
     }
+    // M-4: verify the bytes match the claimed type (extension + MIME were
+    // already checked by the fileFilter before the file reached disk).
+    const contentError = validateAttachmentFile(req.file.path, req.file.originalname, req.file.mimetype);
+    if (contentError) {
+      removeUpload(req.file);
+      return res.status(400).json({ error: contentError });
+    }
+    // M-5: per-grievance quota — at most 10 files and 100 MB total, so
+    // one grievance cannot fill the disk.
+    const { rows: [quota] } = await pool.query(
+      `SELECT COUNT(*)::int AS n, COALESCE(SUM(size_bytes), 0)::int AS total
+         FROM attachments WHERE grievance_id = $1`,
+      [req.grievance.id]
+    );
+    if (quota.n >= MAX_ATTACHMENTS_PER_GRIEVANCE) {
+      removeUpload(req.file);
+      return res.status(400).json({ error: `At most ${MAX_ATTACHMENTS_PER_GRIEVANCE} attachments per grievance` });
+    }
+    if (quota.total + req.file.size > MAX_ATTACHMENT_BYTES_PER_GRIEVANCE) {
+      removeUpload(req.file);
+      return res.status(400).json({ error: 'Total attachments per grievance must not exceed 100 MB' });
+    }
+    const g = req.grievance;
     const { rows: [att] } = await pool.query(
       `INSERT INTO attachments (grievance_id, uploader_id, filename, stored_name, mime_type, size_bytes, is_internal)
        VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING *`,
-      [g.id, req.user.id, req.file.originalname, req.file.filename, req.file.mimetype, req.file.size, isInternal]
+      [g.id, req.user.id, filename, req.file.filename, req.file.mimetype, req.file.size, isInternal]
     );
     // Fix pass 7: attachment uploads are audit rows now (previously an
     // upload left no trace in the trail). The field names the visibility
@@ -958,7 +1158,7 @@ router.post('/:id/attachments', requireAuth, upload.single('file'), async (req, 
     // below can strip internal-upload entries from the contractor's view
     // entirely, exactly like internal notes.
     await audit(pool, g.id, req.user.id, 'attachment_uploaded',
-      isInternal ? 'internal attachment' : 'attachment', null, req.file.originalname);
+      isInternal ? 'internal attachment' : 'attachment', null, filename);
     res.status(201).json(att);
   } catch (err) { next(err); }
 });
@@ -987,6 +1187,16 @@ router.get('/attachments/:attId/download', requireAuth, async (req, res, next) =
     }
     const filePath = path.join(UPLOAD_DIR, att.stored_name);
     if (!fs.existsSync(filePath)) return res.status(404).json({ error: 'File missing on disk' });
+    // M-2: audit the download (scope 'admin' so it shows in the admin
+    // trail, grievance_id so it also shows on the grievance's history).
+    // Best-effort — a logging failure must not break the download.
+    try {
+      await pool.query(
+        `INSERT INTO audit_log (grievance_id, scope, actor_id, action, field, old_value, new_value)
+         VALUES ($1, 'admin', $2, 'attachment_downloaded', 'attachment', NULL, $3)`,
+        [att.grievance_id, req.user.id, att.filename]
+      );
+    } catch (auditErr) { console.error('[api] download audit failed:', auditErr.message); }
     res.download(filePath, att.filename);
   } catch (err) { next(err); }
 });

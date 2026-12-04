@@ -12,61 +12,95 @@ import { pool } from './db.js';
  * - Login attempts are rate-limited in routes/auth.js (5 failures / 15 min
  *   per email+IP -> 429) to stop password guessing against the demo.
  *
- * Fix pass 7: passwords are hashed with bcrypt (cost 10). Accounts seeded
- * before this pass still carry the old SHA-256 hashes — verifyPassword()
- * accepts them, and a successful login transparently upgrades the stored
- * hash to bcrypt, so the live Render database (and any older seed) keeps
- * working with no password reset and no downtime.
+ * Security (3 Dec 2026): passwords are bcrypt (cost 12) ONLY — the old
+ * SHA-256 fallback is deleted. Any pre-bcrypt hash left in a database is
+ * upgraded once by the boot migration (migrate.js): a legacy hash of the
+ * published demo password 'rodic123' is re-hashed to bcrypt in place, and
+ * any other legacy hash is replaced with a random bcrypt hash while the
+ * account is flagged password_reset_required, so its owner must set a new
+ * password via POST /api/auth/change-password (current password required).
+ *
+ * Sessions store SHA-256(token), never the raw token — a read-only
+ * database leak does not hand out live sessions. Tokens live 12 h.
  *
  * This is deliberately simple for a panel demo; a production build must
  * use HttpOnly cookies and proper session rotation.
  */
 
-const BCRYPT_ROUNDS = 10;
+const BCRYPT_ROUNDS = 12;
+
+// The published demo password. New accounts must not reuse it (H-5).
+export const DEMO_PASSWORD = 'rodic123';
 
 export async function hashPassword(password) {
   return bcrypt.hash(String(password), BCRYPT_ROUNDS);
 }
 
-function isBcryptHash(stored) {
-  return typeof stored === 'string' && stored.startsWith('$2');
+/** SHA-256 of a session token — what is actually stored in `sessions`. */
+export function hashSessionToken(token) {
+  return createHash('sha256').update(String(token)).digest('hex');
 }
 
-function sha256(password) {
-  return createHash('sha256').update(String(password)).digest('hex');
+/**
+ * Password policy (H-5): at least 12 characters, at least one letter and
+ * one digit, and not the published demo password. Returns null when the
+ * password is acceptable, otherwise a human-readable reason.
+ */
+export function validatePassword(password) {
+  const pw = String(password || '');
+  if (pw.length < 12) return 'Password must be at least 12 characters';
+  if (!/[A-Za-z]/.test(pw) || !/[0-9]/.test(pw)) {
+    return 'Password must contain at least one letter and one digit';
+  }
+  if (pw === DEMO_PASSWORD) return 'Password must not be the demo password';
+  return null;
 }
 
-/** True when `plain` matches the stored hash — bcrypt or legacy SHA-256. */
+/** bcrypt only — a non-bcrypt stored hash never verifies (H-2). */
 export async function verifyPassword(plain, stored) {
-  if (!stored) return false;
-  if (isBcryptHash(stored)) return bcrypt.compare(String(plain), stored);
-  return sha256(plain) === stored;
-}
-
-/** True when the stored hash is a legacy SHA-256 hash (needs an upgrade). */
-export function isLegacyHash(stored) {
-  return !!stored && !isBcryptHash(stored);
+  if (!stored || typeof stored !== 'string' || !stored.startsWith('$2')) return false;
+  return bcrypt.compare(String(plain), stored);
 }
 
 export async function login(email, password) {
   const { rows } = await pool.query('SELECT * FROM users WHERE email = $1', [email]);
   const user = rows[0];
   if (!user || !(await verifyPassword(password, user.password_hash))) return null;
-  // Legacy SHA-256 hash that just verified: upgrade it to bcrypt now,
-  // in place. A failure here must never block the login itself.
-  if (isLegacyHash(user.password_hash)) {
-    try {
-      await pool.query('UPDATE users SET password_hash = $1 WHERE id = $2',
-        [await hashPassword(password), user.id]);
-    } catch { /* upgrade is best-effort; the login still succeeds */ }
-  }
+  // Account flagged by the legacy-hash migration: no session until the
+  // owner sets a new password (POST /api/auth/change-password).
+  if (user.password_reset_required) return { resetRequired: true };
   const token = randomBytes(32).toString('hex');
   const expires = new Date(Date.now() + 12 * 60 * 60 * 1000);
   await pool.query(
     'INSERT INTO sessions (id, user_id, expires_at) VALUES ($1, $2, $3)',
-    [token, user.id, expires]
+    [hashSessionToken(token), user.id, expires]
   );
   return { token, user: publicUser(user) };
+}
+
+/**
+ * Change a password (M-9). Verifies the current password, enforces the
+ * policy on the new one, stores a bcrypt hash, clears the reset flag and
+ * invalidates ALL sessions for the user (other devices are logged out).
+ * Returns { ok: true, user } or { error }.
+ */
+export async function changePassword(email, currentPassword, newPassword) {
+  const { rows } = await pool.query('SELECT * FROM users WHERE email = $1', [email]);
+  const user = rows[0];
+  if (!user || !(await verifyPassword(currentPassword, user.password_hash))) {
+    return { error: 'Invalid email or current password' };
+  }
+  const policyError = validatePassword(newPassword);
+  if (policyError) return { error: policyError };
+  if (await verifyPassword(newPassword, user.password_hash)) {
+    return { error: 'New password must be different from the current password' };
+  }
+  await pool.query(
+    'UPDATE users SET password_hash = $1, password_reset_required = FALSE WHERE id = $2',
+    [await hashPassword(newPassword), user.id]
+  );
+  await pool.query('DELETE FROM sessions WHERE user_id = $1', [user.id]);
+  return { ok: true, user: publicUser(user) };
 }
 
 export function publicUser(u) {
@@ -81,7 +115,7 @@ export async function requireAuth(req, res, next) {
   const { rows } = await pool.query(
     `SELECT u.* FROM sessions s JOIN users u ON u.id = s.user_id
       WHERE s.id = $1 AND s.expires_at > now()`,
-    [token]
+    [hashSessionToken(token)]
   );
   if (!rows[0]) return res.status(401).json({ error: 'Invalid or expired token' });
   req.user = rows[0];

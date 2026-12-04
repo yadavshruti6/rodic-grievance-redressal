@@ -8,8 +8,9 @@
  * the existing list endpoint — no new queries, no rule changes.
  */
 import { useEffect, useState, useCallback, useRef } from 'react';
+import { AlertTriangle, CheckCircle2 } from 'lucide-react';
 import { cachedApi, buildGrievanceQuery, fmtDay } from '../api.js';
-import { Spinner, EmptyState, StatusBadge, LevelBadge, SlaCountdown } from '../components.jsx';
+import { Spinner, EmptyState, StatusBadge, LevelBadge, SlaCountdown, DeadlineProgress, AlertBanner } from '../components.jsx';
 
 const PAGE_SIZE = 20;
 
@@ -22,6 +23,28 @@ export default function Escalations({ user, onOpen }) {
   const [total, setTotal] = useState(0);
   const [totalPages, setTotalPages] = useState(1);
   const hasRows = useRef(false);
+  // Summary strip: real totals per view (page_size=1 keeps the
+  // response tiny — only `total` is read).
+  const [totals, setTotals] = useState({ breached: null, l2: null, l3: null });
+
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      const get = async (q) => {
+        const d = await cachedApi(`/api/grievances?${q}`, 30000);
+        return Array.isArray(d) ? d.length : (d.total ?? 0);
+      };
+      try {
+        const [b, l2, l3] = await Promise.all([
+          get(buildGrievanceQuery({ breached: true, page: 1, pageSize: 1 })),
+          get(buildGrievanceQuery({ level: 2, page: 1, pageSize: 1 })),
+          get(buildGrievanceQuery({ level: 3, page: 1, pageSize: 1 })),
+        ]);
+        if (!cancelled) setTotals({ breached: b, l2, l3 });
+      } catch { /* summary strip is best-effort */ }
+    })();
+    return () => { cancelled = true; };
+  }, []);
 
   const load = useCallback(async () => {
     if (!hasRows.current) setLoading(true);
@@ -72,6 +95,34 @@ export default function Escalations({ user, onOpen }) {
         </div>
       </div>
 
+      {mode === 'breached' && total > 0 && (
+        <AlertBanner tone="red" icon={<AlertTriangle />}>
+          <strong>{total} case{total === 1 ? '' : 's'} past {total === 1 ? 'its' : 'their'} resolve deadline</strong>
+          {' '}— escalated automatically. These need an officer today.
+        </AlertBanner>
+      )}
+
+      <div className="kpi-grid" role="region" aria-label="Escalation totals" style={{ marginBottom: 16 }}>
+        <div className="kpi-card">
+          <div className="kpi-top"><span className="kpi-ico tone-red" aria-hidden="true"><AlertTriangle size={18} /></span></div>
+          <div className="num">{totals.breached ?? '—'}</div>
+          <div className="lbl">SLA breached</div>
+          <div className="hint">Past the resolve deadline</div>
+        </div>
+        <div className="kpi-card">
+          <div className="kpi-top"><span className="kpi-ico tone-amber" aria-hidden="true"><AlertTriangle size={18} /></span></div>
+          <div className="num">{totals.l2 ?? '—'}</div>
+          <div className="lbl">At Level 2</div>
+          <div className="hint">Project Director</div>
+        </div>
+        <div className="kpi-card">
+          <div className="kpi-top"><span className="kpi-ico tone-red" aria-hidden="true"><AlertTriangle size={18} /></span></div>
+          <div className="num">{totals.l3 ?? '—'}</div>
+          <div className="lbl">At Level 3</div>
+          <div className="hint">Chief Engineer</div>
+        </div>
+      </div>
+
       <div className="tabs" role="tablist" aria-label="Escalation views">
         {[
           ['breached', 'SLA breached'],
@@ -79,7 +130,7 @@ export default function Escalations({ user, onOpen }) {
           ['l3', 'Level 3'],
           ['all', 'All grievances'],
         ].map(([key, label]) => (
-          <button key={key} role="tab" className={mode === key ? 'active' : ''} onClick={() => pickMode(key)}>{label}</button>
+          <button key={key} role="tab" aria-selected={mode === key} className={mode === key ? 'active' : ''} onClick={() => pickMode(key)}>{label}</button>
         ))}
       </div>
 
@@ -90,7 +141,7 @@ export default function Escalations({ user, onOpen }) {
           {user?.role === 'admin' ? ' Admins see every case; officers see their own.' : ''}
         </p>
         {rows.length === 0 ? (
-          <EmptyState icon="✅" title="Nothing here" text={mode === 'breached' ? 'No breached cases — every open grievance is still inside its SLA.' : 'No cases at this level right now.'} />
+          <EmptyState icon={<CheckCircle2 size={34} />} title="Nothing here" text={mode === 'breached' ? 'No breached cases — every open grievance is still inside its SLA.' : 'No cases at this level right now.'} />
         ) : (
           <div className="table-wrap">
             <table>
@@ -105,7 +156,7 @@ export default function Escalations({ user, onOpen }) {
                   <tr key={g.id} className="clickable" onClick={() => onOpen(g.id, g.number)}>
                     <td><strong>{g.number}</strong></td>
                     <td>{g.company_name}</td>
-                    <td>{g.subject}</td>
+                    <td className="subject-cell"><span className="subj">{g.subject}</span></td>
                     <td><LevelBadge level={g.level} breached={g.breached} /></td>
                     <td>
                       <span style={{ display: 'inline-flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
@@ -113,7 +164,12 @@ export default function Escalations({ user, onOpen }) {
                         {g.breached && <span className="badge b-breached">Breached</span>}
                       </span>
                     </td>
-                    <td className="num">{fmtDay(g.resolve_deadline)}</td>
+                    <td>
+                      <span className="deadline-cell">
+                        <span className="d-date">{fmtDay(g.resolve_deadline)}</span>
+                        <DeadlineProgress g={g} />
+                      </span>
+                    </td>
                     <td><SlaCountdown g={g} /></td>
                     <td><button className="btn ghost small" onClick={(e) => { e.stopPropagation(); onOpen(g.id, g.number); }}>Open →</button></td>
                   </tr>

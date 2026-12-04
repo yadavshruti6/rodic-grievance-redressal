@@ -2,6 +2,13 @@ import pg from 'pg';
 
 const { Pool } = pg;
 
+// L-5: fail closed in production — never fall back to the weak local
+// rodic/rodic credentials on a deployed environment. Local dev and tests
+// (NODE_ENV unset) keep the documented local fallback.
+if (process.env.NODE_ENV === 'production' && !process.env.DATABASE_URL) {
+  throw new Error('DATABASE_URL is required in production (refusing the local-dev fallback)');
+}
+
 export const pool = new Pool({
   connectionString:
     process.env.DATABASE_URL ||

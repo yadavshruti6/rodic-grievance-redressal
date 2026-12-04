@@ -1,5 +1,6 @@
 import express from 'express';
 import cors from 'cors';
+import helmet from 'helmet';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { pool } from './db.js';
@@ -16,7 +17,31 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 export function createApp() {
   const app = express();
-  app.use(cors());
+  // M-10: Render/nginx terminate TLS and set X-Forwarded-For — trust one
+  // proxy hop so req.ip (rate limiting) is the real client, not the proxy.
+  app.set('trust proxy', 1);
+  // H-3: security headers (CSP, X-Frame-Options DENY, nosniff, referrer
+  // policy come from helmet's defaults). The API serves JSON only, so the
+  // policy is tight: same-origin everything, no inline scripts.
+  app.use(helmet({
+    contentSecurityPolicy: {
+      directives: {
+        defaultSrc: ["'self'"],
+        scriptSrc: ["'self'"],
+        styleSrc: ["'self'", "'unsafe-inline'"],
+        imgSrc: ["'self'", 'data:'],
+        connectSrc: ["'self'"],
+      },
+    },
+    frameguard: { action: 'deny' },
+  }));
+  // H-4: restrictive CORS — exact origins only. Bearer auth (no cookies),
+  // so credentials stay false. Override with CORS_ORIGINS
+  // (comma-separated) for preview deployments.
+  const CORS_ORIGINS = (process.env.CORS_ORIGINS
+    || 'http://localhost:5173,http://localhost:8080,https://rodic-grievance-redressal.vercel.app')
+    .split(',').map((s) => s.trim()).filter(Boolean);
+  app.use(cors({ origin: CORS_ORIGINS, credentials: false }));
   app.use(express.json({ limit: '2mb' }));
   app.use(express.urlencoded({ extended: true }));
 
@@ -36,9 +61,20 @@ export function createApp() {
     } catch (err) { next(err); }
   });
 
+  // L-1: JSON 404 (the Express default is an HTML page that leaks the
+  // framework's default error text and is inconsistent with the API).
+  app.use((req, res) => res.status(404).json({ error: 'Not found' }));
+
+  // M-1: never leak internal details (e.g. Postgres messages carrying
+  // schema internals) in 5xx responses. 4xx messages set deliberately
+  // by a route are still returned — they explain what the caller did
+  // wrong. Everything is logged server-side.
   app.use((err, req, res, _next) => {
     console.error('[api]', err);
-    res.status(err.status || 500).json({ error: err.message || 'Internal server error' });
+    const status = err.status || 500;
+    res.status(status).json({
+      error: status >= 500 ? 'Internal server error' : (err.message || 'Internal server error'),
+    });
   });
   return app;
 }

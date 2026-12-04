@@ -109,3 +109,36 @@ describe('computeDeadline', () => {
     assert.equal(d.toISOString(), '2026-12-15T12:30:00.000Z');
   });
 });
+
+describe('month-end and year-end boundaries', () => {
+  // Seed holidays include 2026-12-25 and 2027-01-01 (plus the panel
+  // holiday 2026-12-07). IST has no daylight saving, so 18:00 IST is
+  // always 12:30 UTC, in December and in January.
+  const HOL_YE = new Set(['2026-12-07', '2026-12-25', '2027-01-01']);
+
+  it('year-end: Thu 31 Dec 17:00 IST -> ack Mon 4 Jan, resolve Mon 11 Jan 2027', () => {
+    // Fri 1 Jan 2027 is a holiday, Sat 2 Jan is a 1st Saturday (works),
+    // Sat 9 Jan is a 2nd Saturday (off).
+    assert.equal(isWorkingDay('2027-01-01', HOL_YE), false);
+    assert.equal(isWorkingDay('2027-01-02', HOL_YE), true);
+    assert.equal(isWorkingDay('2027-01-09', HOL_YE), false);
+    assert.equal(computeSlaStart('2026-12-31T11:30:00Z', HOL_YE), '2026-12-31');
+    // Ack = 2 wd: Sat 2 Jan (1), Mon 4 Jan (2).
+    assert.equal(computeDeadline('2026-12-31', 2, HOL_YE).toISOString(), '2027-01-04T12:30:00.000Z');
+    // Resolve = 7 wd: Sat 2, Mon 4, Tue 5, Wed 6, Thu 7, Fri 8, Mon 11
+    // (Sat 9 Jan is a 2nd Saturday, Sun 10 is skipped).
+    assert.equal(computeDeadline('2026-12-31', 7, HOL_YE).toISOString(), '2027-01-11T12:30:00.000Z');
+  });
+
+  it('month-end: Fri 30 Oct 17:00 IST -> ack Mon 2 Nov, resolve Sat 7 Nov', () => {
+    // Sat 31 Oct is a 5th Saturday (works); Sun 1 Nov is skipped;
+    // Sat 7 Nov is a 1st Saturday (works). No holidays in this window.
+    const NONE = new Set();
+    assert.equal(isWorkingDay('2026-10-31', NONE), true);
+    assert.equal(computeSlaStart('2026-10-30T11:30:00Z', NONE), '2026-10-30');
+    // Ack = 2 wd: Sat 31 Oct (1), Mon 2 Nov (2).
+    assert.equal(computeDeadline('2026-10-30', 2, NONE).toISOString(), '2026-11-02T12:30:00.000Z');
+    // Resolve = 7 wd: Sat 31 Oct, Mon 2, Tue 3, Wed 4, Thu 5, Fri 6, Sat 7 Nov.
+    assert.equal(computeDeadline('2026-10-30', 7, NONE).toISOString(), '2026-11-07T12:30:00.000Z');
+  });
+});

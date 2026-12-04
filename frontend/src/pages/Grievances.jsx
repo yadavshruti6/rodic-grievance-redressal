@@ -1,6 +1,7 @@
 import { useEffect, useState, useCallback, useRef } from 'react';
+import { PlusCircle, Download, SearchX } from 'lucide-react';
 import { cachedApi, fmtDay, getToken, apiUrl, buildGrievanceQuery, CATEGORIES, STATUSES } from '../api.js';
-import { Spinner, EmptyState, StatusBadge, LevelBadge, CategoryLabel, SlaCountdown } from '../components.jsx';
+import { EmptyState, StatusBadge, LevelBadge, CategoryLabel, SlaCountdown, DeadlineProgress, SkeletonCard } from '../components.jsx';
 
 // Fix pass 7: the list is paginated (20 rows per page). The demo dataset
 // fits on one page today, but the list used to cap silently at 200 rows
@@ -146,10 +147,10 @@ export default function Grievances({ user, preset, onOpen, onNew }) {
           </p>
         </div>
         {user.role === 'contractor' && (
-          <button className="btn" onClick={onNew}>+ Raise grievance</button>
+          <button className="btn" onClick={onNew}><PlusCircle size={15} aria-hidden="true" /> Raise grievance</button>
         )}
         {user.role !== 'contractor' && (
-          <button className="btn ghost" onClick={exportRegister}>Export register (.xlsx)</button>
+          <button className="btn ghost" onClick={exportRegister}><Download size={15} aria-hidden="true" /> Export register (.xlsx)</button>
         )}
       </div>
 
@@ -219,12 +220,12 @@ export default function Grievances({ user, preset, onOpen, onNew }) {
         </div>
       </div>
 
-      {loading && <Spinner label="Loading grievances…" />}
+      {loading && <SkeletonCard lines={6} />}
       {refreshing && !loading && <p className="muted" role="status" style={{ padding: '4px 4px 0' }}>Updating…</p>}
       {error && <div className="err" role="alert">{error} <button className="btn ghost small" onClick={load}>Retry</button></div>}
       {!loading && !error && visible.length === 0 && (
         <div className="card">
-          <EmptyState icon="🔍" title="No grievances match" text="Try clearing a filter or searching a different number or subject." action={anyFilter ? <div className="btn-row" style={{ justifyContent: 'center' }}><button className="btn ghost" onClick={clearFilters}>Clear all filters</button></div> : null} />
+          <EmptyState icon={<SearchX size={34} />} title="No grievances match" text="Try clearing a filter or searching a different number or subject." action={anyFilter ? <div className="btn-row" style={{ justifyContent: 'center' }}><button className="btn ghost" onClick={clearFilters}>Clear all filters</button></div> : null} />
         </div>
       )}
       {!loading && !error && visible.length > 0 && (
@@ -233,16 +234,18 @@ export default function Grievances({ user, preset, onOpen, onNew }) {
             <table>
               <thead>
                 <tr>
-                  <th>Grievance ID</th><th>Contractor</th><th>Subject</th><th>Category</th><th>Package</th>
-                  <th>Level</th><th>Status</th><th className="num">Age</th><th className="num">Original deadline</th><th className="num">Current deadline</th><th>SLA countdown</th><th>Actions</th>
+                  <th>Grievance ID</th><th>Subject</th><th>Category</th><th>Package</th>
+                  <th>Level</th><th>Status</th><th className="num">Age</th><th>Resolve by</th><th>SLA countdown</th><th>Actions</th>
                 </tr>
               </thead>
               <tbody>
                 {visible.map((g) => (
                   <tr key={g.id} className="clickable" onClick={() => onOpen(g.id, g.number)}>
-                    <td><strong>{g.number}</strong></td>
-                    <td>{g.company_name}</td>
-                    <td>{g.subject}</td>
+                    <td className="id-cell">{g.number}</td>
+                    <td className="subject-cell">
+                      <span className="subj">{g.subject}</span>
+                      <span className="subj-sub">{g.company_name}</span>
+                    </td>
                     <td><CategoryLabel category={g.category} /></td>
                     <td>{g.package_code}</td>
                     <td><LevelBadge level={g.level} breached={g.breached} /></td>
@@ -254,8 +257,12 @@ export default function Grievances({ user, preset, onOpen, onNew }) {
                       {g.breached && <span className="badge b-breached">Breached</span>}
                     </span></td>
                     <td className="num">{g.age_working_days != null ? `${g.age_working_days} wd` : '—'}</td>
-                    <td className="num">{fmtDay(g.original_resolve_deadline)}</td>
-                    <td className="num">{fmtDay(g.resolve_deadline)}</td>
+                    <td>
+                      <span className="deadline-cell">
+                        <span className="d-date">{fmtDay(g.resolve_deadline)}</span>
+                        <DeadlineProgress g={g} />
+                      </span>
+                    </td>
                     <td><SlaCountdown g={g} /></td>
                     <td><button className="btn ghost small" onClick={(e) => { e.stopPropagation(); onOpen(g.id, g.number); }}>Open →</button></td>
                   </tr>

@@ -131,6 +131,7 @@ describe('parseRoute — sidebar routes (redesign, 3 Dec 2026)', () => {
     assert.deepEqual(parseRoute('/users'), { name: 'users' });
     assert.deepEqual(parseRoute('/audit'), { name: 'audit' });
     assert.deepEqual(parseRoute('/clock'), { name: 'clock' });
+    assert.deepEqual(parseRoute('/settings'), { name: 'settings' });
   });
 
   it('reads breached and search presets out of the list query string', () => {
@@ -154,6 +155,7 @@ describe('viewToPath — sidebar routes round-trip', () => {
       { name: 'users' },
       { name: 'audit' },
       { name: 'clock' },
+      { name: 'settings' },
       { name: 'grievances', preset: { breached: true } },
       { name: 'grievances', preset: { q: 'payment' } },
     ];
@@ -170,7 +172,7 @@ describe('routeView — sidebar role gates', () => {
     const admin = { role: 'admin' };
     const contractor = { role: 'contractor' };
     const officer = { role: 'officer_l1' };
-    for (const name of ['packages', 'holidays', 'users', 'audit', 'clock']) {
+    for (const name of ['packages', 'holidays', 'users', 'audit', 'clock', 'settings']) {
       assert.deepEqual(routeView({ name }, admin), { name });
       assert.deepEqual(routeView({ name }, officer), { name: 'dashboard' });
       assert.deepEqual(routeView({ name }, contractor), { name: 'dashboard' });

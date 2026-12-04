@@ -21,21 +21,30 @@
  *      Hook: initialLevelFor(amount) in this file, used by the create
  *      route. When inactive it always returns 1.
  *  B — SLA counted in working hours (09:30–18:00) instead of working
- *      days. Hook: slaMode() in this file. The working-hours engine is
- *      NOT implemented — when (and only when) B is confirmed, the
- *      deadline functions in workingDays.js gain a working-hours mode
- *      behind this flag. Until then the app stays on working days.
+ *      days. Hook: slaMode() in this file. The working-hours engine IS
+ *      implemented (workingDays.js: computeSlaStartHours,
+ *      addWorkingHours, computeDeadlineHours, workingMinutesBetween;
+ *      sla.js: initialDeadlines / shiftDeadlineHours /
+ *      pausedWorkingHours are variant-aware) and covered by tests, but
+ *      it only runs when B is active. Until then the app stays on
+ *      working days. Hour budgets (documented assumption — the PDF
+ *      gives no hour figures): 1 working day = 8.5 working hours, so
+ *      L1 ack 2 wd = 17 h, L1 resolve 7 wd = 59.5 h, L2/L3 resolve
+ *      5 wd = 42.5 h.
  *  C — Contractor can reopen only once; a second dispute goes straight
  *      to Level 3 with a 3-working-day deadline. Hook: reopenPolicy()
  *      in this file, used by the status route's reopen branch. When
  *      inactive every reopen follows the core rule (fresh 7-day window).
  *  D — Officer leave table with named alternates; history shows both
- *      names. Hook: the routing snapshot in the create route reads
- *      resolveOfficer() in this file, which today returns the rostered
- *      officer unchanged. When D is confirmed, a `leave` table
- *      (officer_id, alternate_id, from_date, to_date) is added and this
- *      helper resolves the alternate — the grievance stores both ids so
- *      the audit trail can show both names.
+ *      names. Hook: resolveOfficerOn() in this file (async, DB-backed),
+ *      used by the create route and the escalation sweep. The `leave`
+ *      table (officer_id, alternate_id, from_date, to_date) exists in
+ *      schema.sql; the admin routes in routes/admin.js manage it. When
+ *      D is inactive the rostered officer is returned unchanged. When
+ *      D is active and the rostered officer is on leave on `dateKey`,
+ *      the alternate is returned — unless the alternate is themselves
+ *      on leave that day, in which case routing falls back to the
+ *      rostered officer (one level only, no chains).
  *
  * Nothing in this file changes behaviour while ACTIVE_VARIANT is null.
  */
@@ -98,4 +107,34 @@ export function reopenPolicy(grievance) {
  * officer and the resolved one so history can show both names. */
 export function resolveOfficer(rosteredOfficerId) {
   return { officerId: rosteredOfficerId, rosteredOfficerId, alternateOfficerId: null };
+}
+
+// VARIANT-DEPENDENT — inactive until Rodic confirms A/B/C/D.
+/** Async, DB-backed version of resolveOfficer(): resolve the officer who
+ * actually handles a grievance arriving or escalating on `dateKey`
+ * (an IST 'YYYY-MM-DD' key). Core (D inactive): the rostered officer
+ * unchanged, without touching the database. Variant D: if the rostered
+ * officer is on leave that day, return their named alternate — unless
+ * the alternate is themselves on leave, in which case fall back to the
+ * rostered officer. `client` is a pg client/pool (the caller's
+ * transaction when one is open). */
+export async function resolveOfficerOn(client, rosteredOfficerId, dateKey) {
+  const base = { officerId: rosteredOfficerId, rosteredOfficerId, alternateOfficerId: null };
+  if (activeVariant !== 'D' || !rosteredOfficerId) return base;
+  const { rows } = await client.query(
+    `SELECT alternate_id FROM leave
+      WHERE officer_id = $1 AND from_date <= $2 AND to_date >= $2
+      ORDER BY from_date DESC LIMIT 1`,
+    [rosteredOfficerId, dateKey]
+  );
+  if (!rows[0]) return base;
+  const alternateId = rows[0].alternate_id;
+  // Fallback if the alternate is unavailable (on leave the same day):
+  // the rostered officer keeps the case. One level only, no chains.
+  const { rows: altOnLeave } = await client.query(
+    `SELECT 1 FROM leave WHERE officer_id = $1 AND from_date <= $2 AND to_date >= $2 LIMIT 1`,
+    [alternateId, dateKey]
+  );
+  if (altOnLeave.length) return base;
+  return { officerId: alternateId, rosteredOfficerId, alternateOfficerId: alternateId };
 }
