@@ -1,0 +1,27 @@
+{
+  "date": "2026-12-04T14:41:20.864Z",
+  "method": "OSV api.osv.dev/v1/querybatch (npm audit endpoint is policy-blocked on this VM)",
+  "backend": {
+    "label": "backend",
+    "packages": 269,
+    "findings": [
+      {
+        "package": "uuid",
+        "version": "8.3.2",
+        "id": "GHSA-w5hq-g745-h8pq",
+        "summary": "",
+        "severity": "unknown"
+      }
+    ],
+    "bySev": {
+      "unknown": 1
+    }
+  },
+  "frontend": {
+    "label": "frontend",
+    "packages": 118,
+    "findings": [],
+    "bySev": {}
+  },
+  "total": 1
+}

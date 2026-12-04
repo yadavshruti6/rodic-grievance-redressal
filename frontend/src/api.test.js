@@ -5,8 +5,13 @@
  * a different user the dashboard briefly served the PREVIOUS user's
  * role-scoped figures (a contractor saw the admin's global figures,
  * including other companies' grievances, until Refresh was clicked).
- * These tests prove a token change — login, logout, user switch — never
+ * These tests prove a session change — login, logout, user switch — never
  * serves another user's cached data.
+ *
+ * H-1 (4 Dec 2026): the session is an HttpOnly cookie, not a Bearer token
+ * in localStorage. The client sends `credentials: 'include'` and never an
+ * Authorization header; the cache is namespaced by the session user's id.
+ * The tests below prove that, and that localStorage is never touched.
  *
  * Run: npm test   (node --test; no browser, no Vite, no Postgres)
  * The browser globals the client needs (localStorage, fetch) are stubbed
@@ -23,9 +28,12 @@ globalThis.localStorage = {
   removeItem: (k) => store.delete(k),
 };
 
-// The "server" answers /api/dashboard differently per session token —
+// The "server" answers /api/dashboard differently per session user —
 // the admin sees global figures, the contractor only their own company.
 // The audit endpoint answers with admin audit rows (fix pass 9).
+// The stub keys off the session user the client reports (the cookie is
+// invisible to this code, exactly as in a real browser — H-1), and
+// records every request's credentials + headers for the assertions.
 const ADMIN_DASH = { totals: { total: 8, open: 6 }, scope: 'admin-global' };
 const CONTRACTOR_DASH = { totals: { total: 2, open: 2 }, scope: 'contractor-own-company' };
 const AUDIT_ROWS = [
@@ -33,8 +41,10 @@ const AUDIT_ROWS = [
   { id: 2, action: 'admin_package_deleted', field: 'package', old_value: 'PKG-0 — Old', new_value: null, created_at: '2026-12-01T11:00:00.000Z', actor_name: 'Anita Deshmukh' },
 ];
 let fetchCalls = 0;
+let lastOpts = null;
 globalThis.fetch = async (url, opts = {}) => {
   fetchCalls += 1;
+  lastOpts = opts;
   if (String(url).endsWith('/api/admin/audit')) {
     return {
       ok: true,
@@ -43,8 +53,11 @@ globalThis.fetch = async (url, opts = {}) => {
       text: async () => JSON.stringify(AUDIT_ROWS),
     };
   }
-  const auth = (opts.headers && opts.headers.Authorization) || '';
-  const payload = auth === 'Bearer token-contractor' ? CONTRACTOR_DASH : ADMIN_DASH;
+  // H-1: the client sends no Authorization header; the session is the
+  // cookie. The stub reads the session user from the client module to
+  // decide which payload to return (the real server reads the cookie).
+  const uid = api.getSessionUserId();
+  const payload = uid === 'contractor' ? CONTRACTOR_DASH : ADMIN_DASH;
   return {
     ok: true,
     status: 200,
@@ -55,9 +68,27 @@ globalThis.fetch = async (url, opts = {}) => {
 
 const api = await import('./api.js');
 
+describe('H-1 HttpOnly cookie session (4 Dec 2026)', () => {
+  it('api() sends credentials:include and never an Authorization header', async () => {
+    api.setSessionUser({ id: 'admin' });
+    fetchCalls = 0;
+    await api.api('/api/dashboard');
+    assert.equal(lastOpts.credentials, 'include', 'the cookie must be sent on every call');
+    assert.equal(lastOpts.headers.Authorization, undefined, 'no Bearer token may be sent');
+  });
+
+  it('never writes the session to localStorage', async () => {
+    api.setSessionUser({ id: 'admin' });
+    api.setSessionUser(null);
+    api.setSessionUser({ id: 'contractor' });
+    await api.api('/api/dashboard');
+    assert.equal(store.size, 0, 'localStorage must stay empty — the session lives in the cookie');
+  });
+});
+
 describe('cachedApi user scoping (fix pass 3)', () => {
   it('caches within the TTL for the same user', async () => {
-    api.setToken('token-admin');
+    api.setSessionUser({ id: 'admin' });
     fetchCalls = 0;
     const first = await api.cachedApi('/api/dashboard', 60000);
     const second = await api.cachedApi('/api/dashboard', 60000);
@@ -67,13 +98,13 @@ describe('cachedApi user scoping (fix pass 3)', () => {
   });
 
   it('never serves the previous user’s data after a user switch', async () => {
-    api.setToken('token-admin');
+    api.setSessionUser({ id: 'admin' });
     const asAdmin = await api.cachedApi('/api/dashboard', 60000);
     assert.equal(asAdmin.scope, 'admin-global');
 
     // Sign out as admin, sign in as a contractor: the cached admin
     // figures must NOT be served to the contractor.
-    api.setToken('token-contractor');
+    api.setSessionUser({ id: 'contractor' });
     const asContractor = await api.cachedApi('/api/dashboard', 60000);
     assert.equal(asContractor.scope, 'contractor-own-company');
     assert.equal(asContractor.totals.total, 2, 'contractor sees only their own company');
@@ -81,10 +112,10 @@ describe('cachedApi user scoping (fix pass 3)', () => {
   });
 
   it('refetches after logout + login as the first user again', async () => {
-    api.setToken('token-admin');
+    api.setSessionUser({ id: 'admin' });
     await api.cachedApi('/api/dashboard', 60000);
-    api.setToken(null); // logout clears the cache
-    api.setToken('token-admin'); // login again
+    api.setSessionUser(null); // logout clears the cache
+    api.setSessionUser({ id: 'admin' }); // login again
     fetchCalls = 0;
     const again = await api.cachedApi('/api/dashboard', 60000);
     assert.equal(again.scope, 'admin-global');
@@ -92,7 +123,7 @@ describe('cachedApi user scoping (fix pass 3)', () => {
   });
 
   it('invalidateCache(prefix) still invalidates namespaced keys', async () => {
-    api.setToken('token-admin');
+    api.setSessionUser({ id: 'admin' });
     await api.cachedApi('/api/dashboard', 60000);
     fetchCalls = 0;
     api.invalidateCache('/api/dashboard');

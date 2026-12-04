@@ -10,7 +10,7 @@ import grievanceRoutes from './routes/grievances.js';
 import adminRoutes from './routes/admin.js';
 import dashboardRoutes from './routes/dashboard.js';
 import notificationRoutes from './routes/notifications.js';
-import { requireAuth } from './auth.js';
+import { requireAuth, SESSION_COOKIE } from './auth.js';
 import { startEscalationScheduler } from './services/escalation.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -35,13 +35,36 @@ export function createApp() {
     },
     frameguard: { action: 'deny' },
   }));
-  // H-4: restrictive CORS — exact origins only. Bearer auth (no cookies),
-  // so credentials stay false. Override with CORS_ORIGINS
+  // H-4: restrictive CORS — exact origins only. H-1: the session is an
+  // HttpOnly cookie, so browsers only send it cross-origin when the
+  // server answers with Access-Control-Allow-Credentials — credentials
+  // must be true, and the origin must stay an exact allowlist (a '*'
+  // origin is forbidden with credentials). Override with CORS_ORIGINS
   // (comma-separated) for preview deployments.
   const CORS_ORIGINS = (process.env.CORS_ORIGINS
     || 'http://localhost:5173,http://localhost:8080,https://rodic-grievance-redressal.vercel.app')
     .split(',').map((s) => s.trim()).filter(Boolean);
-  app.use(cors({ origin: CORS_ORIGINS, credentials: false }));
+  app.use(cors({ origin: CORS_ORIGINS, credentials: true }));
+  // H-1 CSRF guard: the session cookie is cross-site (SameSite=None),
+  // so a malicious site could make the browser send it with a request.
+  // Browsers always attach an Origin header (or a Referer) to a
+  // cross-site POST, and our own frontend's origin is on the allowlist.
+  // A cookie-authenticated, state-changing request from any other origin
+  // is rejected. Bearer-authenticated requests are exempt — the token is
+  // not ambient, so there is nothing to forge — and neither are safe
+  // methods or requests with no session cookie (login has none yet).
+  const CSRF_SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
+  app.use((req, res, next) => {
+    if (CSRF_SAFE_METHODS.has(req.method)) return next();
+    if (!(req.headers.cookie || '').includes(`${SESSION_COOKIE}=`)) return next();
+    const origin = req.headers.origin || req.headers.referer || '';
+    let allowed = false;
+    try {
+      allowed = CORS_ORIGINS.includes(new URL(origin).origin);
+    } catch { allowed = false; }
+    if (!allowed) return res.status(403).json({ error: 'Cross-site request rejected' });
+    next();
+  });
   app.use(express.json({ limit: '2mb' }));
   app.use(express.urlencoded({ extended: true }));
 

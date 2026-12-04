@@ -639,10 +639,10 @@ Built after the core + panel tests, all covered by `tests/api.test.js`:
   → 429). **In production the login page shows no demo accounts and no
   demo password** (demo UI is gated to dev/localhost); the demo-user list
   endpoint (`GET /api/auth/demo-users`) returns 404 in production.
-  Change the demo passwords before any real use. The auth token is a
-  Bearer token kept in `localStorage` (see "Known limitations" — the
-  HttpOnly-cookie migration is a documented follow-up, not yet done).
-  CORS is an exact-origin allowlist. No real email is sent (outbox only);
+  Change the demo passwords before any real use. The session is an
+  HttpOnly cookie (`rodic_session`, see "Security design" — H-1, done
+  4 Dec 2026); the token is also returned by `/login` for API clients.
+  CORS is an exact-origin allowlist with credentials allowed. No real email is sent (outbox only);
   the UI says "Email delivery not configured" rather than showing email
   as sent.
 - Variant hour budgets (variant B only): 2 wd = 17 h, 7 wd = 59.5 h,
@@ -652,7 +652,7 @@ Built after the core + panel tests, all covered by `tests/api.test.js`:
 ## API reference
 
 Base URL: `http://localhost:4000` locally, `https://rodic-grievance-redressal.onrender.com` live.
-Auth: `Authorization: Bearer <token>` (from `POST /api/auth/login`), except where noted.
+Auth: browsers use the HttpOnly session cookie set by `POST /api/auth/login` (H-1); API clients may use `Authorization: Bearer <token>` from the same response instead.
 All errors are JSON `{ "error": "<message>" }`; 5xx responses are a generic
 `"Internal server error"` (no stack traces). List endpoints are scoped
 server-side — a contractor only ever sees their own company's rows.
@@ -728,24 +728,25 @@ request for an invalid transition gets a 400 explaining why.
   15 min per email+IP → 429 + `Retry-After`).
 - **Sessions:** DB-backed, 12 h expiry, only the SHA-256 of the token is
   stored. Logout invalidates one session; logout-all invalidates every
-  session. **Known limitation (H-1, deferred, not hidden):** the token is
-  still a Bearer token in `localStorage`, not an HttpOnly cookie.
-  Cross-origin Vercel → Render would need `SameSite=None; Secure` +
-  credentialed CORS, and the change touches every frontend fetch and all
-  API tests — a high regression risk two days before the deadline, so it
-  was deferred with compensating controls (helmet + tight CSP, CORS
-  allowlist, hashed session storage, 12 h expiry, rate limiting).
-  Follow-up: move the token to an HttpOnly `Secure; SameSite=None`
-  cookie, set `credentials: 'include'` on the API client, and re-run the
-  full API + frontend suites before merging.
+  session. **H-1 (done 4 Dec 2026):** the session is an HttpOnly cookie
+  (`rodic_session`, `Path=/api`) instead of a Bearer token in
+  `localStorage`. On HTTPS the cookie is `Secure; SameSite=None` (the
+  production frontend is on Vercel, the API on Render — cross-site);
+  on plain HTTP (local dev) it is `SameSite=Lax` without `Secure`.
+  The frontend sends `credentials: 'include'` on every call and never
+  sees the token. Non-browser API clients and the automated tests keep
+  using `Authorization: Bearer <token>`, and `/login` still returns the
+  token in its JSON body for them. Because the cookie is cross-site,
+  cookie-authenticated state-changing requests are rejected unless
+  their `Origin`/`Referer` is on the CORS allowlist (CSRF guard).
 - **Demo credentials in production (C-1, fixed):** the login page no
   longer prints the demo password or lists demo accounts in a production
   build (gated to dev/localhost); `GET /api/auth/demo-users` 404s in
   production. Demo accounts still work in dev/Docker.
 - **Headers / CORS / errors:** helmet + tight CSP (default/script/connect
   `'self'`), `X-Frame-Options: DENY`, restrictive CORS allowlist (exact
-  origins, no credentials), JSON 404s, generic 5xx messages (no stack
-  traces or secrets), `CRON_SECRET` compared in constant time,
+  origins, credentials allowed for the HttpOnly session cookie — H-1),
+  JSON 404s, generic 5xx messages (no stack traces or secrets), `CRON_SECRET` compared in constant time,
   production refuses to start without `DATABASE_URL`.
 - **Input / files:** all request bodies validated (400s, never 500s);
   list search escapes LIKE wildcards; all SQL is parameterized (no
@@ -758,10 +759,19 @@ request for an invalid transition gets a 400 explaining why.
   exports, downloads, holiday changes, test-clock changes and outbox
   retries are all audited (best-effort, never blocks the operation).
   The audit table is append-only (trigger blocks UPDATE/DELETE).
-- **Dependencies:** `npm audit` could **not** run on the build VM
-  (registry policy blocked it, 403 `policy_denied`, 3 Dec 2026) — dependency
-  vulnerabilities are **unverified, not clean**. Run `npm audit` on an
-  unblocked network before calling the deployment fully verified.
+- **Dependencies:** `npm audit` cannot run on the build VM (the registry
+  policy blocks the audit endpoint, 403 `policy_denied`), so the audit
+  was run against the OSV database instead (4 Dec 2026, same advisory
+  data; script `docs/osv-audit.mjs`, report
+  `docs/osv-audit-2026-12-04.json`): backend 1 finding, frontend 0.
+  The 11 multer findings from the first run (all DoS, fixed in multer
+  2.x) are fixed by the multer 2.5.0 upgrade (4 Dec 2026, all backend
+  tests still pass). The one remaining finding is `uuid@8.3.2`
+  (GHSA-w5hq-g745-h8pq, missing buffer bounds check in v3/v5/v6 when a
+  buffer is provided) — a transitive dependency of exceljs, which only
+  uses `uuid.v4`; the vulnerable code path is not called, and uuid 9+
+  is ESM-only so it cannot be forced without breaking exceljs. It is
+  recorded here, not hidden.
   Production dependency versions are listed in the security audit
   (`~/workspace/goals/2027-software-engineering-job-search/files/rodic-security-audit-2026-12-03.md`).
 
@@ -775,17 +785,20 @@ request for an invalid transition gets a 400 explaining why.
 - **No real email:** notifications are recorded in the outbox + in-app;
   email rows stay `pending` and the UI says email is not configured.
   Nothing is ever shown as sent when it was not delivered.
-- **Auth token in `localStorage`** (H-1, see Security design) — the
-  HttpOnly-cookie migration is the one known follow-up.
 - **Free database expiry:** the Render Postgres free database expires
   **30 Dec 2026** (migration to Supabase is a separate, in-progress
   thread; it is not part of this repo's code).
 - **`docker compose up --build` end-to-end is not yet verified** on a
-  normal Docker host (the build VM cannot start containers — no
-  `CAP_NET_ADMIN`, `setns` blocked). The compose file is syntax-valid
-  and the same flows were verified natively.
-- **Demo recording is stale** (pre-redesign, `https://youtu.be/JEo-rZW1nms`)
-  — a re-record of the final UI is still to be done.
+  normal Docker host (the build VM cannot start containers — Docker
+  29.1.3 + Compose v2.39.2 installed 4 Dec 2026, daemon runs, but
+  container start fails: `setns: operation not permitted`, bridge
+  creation `operation not permitted`, overlay mount invalid argument).
+  The compose file is syntax-valid (`docker compose config` renders
+  cleanly) and the same flows were verified natively.
+- **Demo recording:** re-recorded 4 Dec 2026 from the final UI (3 min
+  54 s, mp4) — the hosted link (YouTube Unlisted) is still to be
+  created; the old `https://youtu.be/JEo-rZW1nms` is the pre-redesign
+  recording and must not be submitted.
 - **Variant B hour budgets** (17 / 59.5 / 42.5 h) are a documented
   assumption — the PDF gives working-day figures only.
 

@@ -1,5 +1,5 @@
 import express from 'express';
-import { changePassword, hashSessionToken, login, publicUser, requireAuth } from '../auth.js';
+import { changePassword, clearSessionCookie, hashSessionToken, login, publicUser, requireAuth, setSessionCookie } from '../auth.js';
 import { pool } from '../db.js';
 import { isNonEmptyString } from '../validate.js';
 
@@ -96,6 +96,10 @@ router.post('/login', async (req, res, next) => {
     }
     recordSuccess(req, email);
     await auditAuthEvent('login', result.user.id, email);
+    // H-1: set the HttpOnly session cookie for browsers. The token is
+    // still returned in the body for API clients and the tests; the
+    // browser frontend ignores it and never stores it in localStorage.
+    setSessionCookie(res, result.token, req);
     res.json(result);
   } catch (err) { next(err); }
 });
@@ -126,8 +130,11 @@ router.get('/me', requireAuth, (req, res) => res.json(publicUser(req.user)));
 
 router.post('/logout', requireAuth, async (req, res, next) => {
   try {
-    const token = (req.headers.authorization || '').replace('Bearer ', '');
+    // H-1: the token came from the cookie or the Bearer header —
+    // requireAuth saved whichever it used on req.sessionToken.
+    const token = req.sessionToken || '';
     await pool.query('DELETE FROM sessions WHERE id = $1', [hashSessionToken(token)]);
+    clearSessionCookie(res, req);
     await auditAuthEvent('logout', req.user.id, req.user.email);
     res.json({ ok: true });
   } catch (err) { next(err); }
@@ -137,6 +144,7 @@ router.post('/logout', requireAuth, async (req, res, next) => {
 router.post('/logout-all', requireAuth, async (req, res, next) => {
   try {
     await pool.query('DELETE FROM sessions WHERE user_id = $1', [req.user.id]);
+    clearSessionCookie(res, req);
     await auditAuthEvent('logout_all', req.user.id, req.user.email);
     res.json({ ok: true });
   } catch (err) { next(err); }

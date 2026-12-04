@@ -44,6 +44,21 @@ const json = (method, token, body) => ({
 const tryLogin = (email, password) =>
   api('/api/auth/login', json('POST', null, { email, password }));
 
+/** H-1 (4 Dec 2026): the session is an HttpOnly cookie. Node's fetch
+ * does not store cookies, so the tests pass the cookie back by hand
+ * (exactly what a browser does automatically) and set an Origin header
+ * on cookie POSTs (browsers always send one; undici does not). */
+// The raw session cookie value (rodic_session=<token>) from a login.
+const loginCookie = async (email = 'admin@test.demo') => {
+  const r = await tryLogin(email, 'rodic123');
+  assert.equal(r.status, 200);
+  const setCookie = r.headers.get('set-cookie') || '';
+  return { setCookie, cookie: setCookie.split(';')[0], body: await r.json() };
+};
+const withCookie = (cookie, extra = {}) => ({
+  headers: { Cookie: cookie, ...extra },
+});
+
 async function hashOf(email) {
   const { rows } = await pool.query('SELECT password_hash FROM users WHERE email = $1', [email]);
   return rows[0]?.password_hash;
@@ -215,5 +230,63 @@ describe('auth: bcrypt + rate limiting', () => {
     // one after it a 429. With it, two failures in a row are plain 401s.
     assert.equal((await tryLogin('reset@test.demo', 'wrong')).status, 401);
     assert.equal((await tryLogin('reset@test.demo', 'wrong')).status, 401);
+  });
+
+  it('login sets an HttpOnly cookie and still returns the token for API clients', async () => {
+    const { setCookie, body } = await loginCookie();
+    assert.match(setCookie, /rodic_session=/, 'login must set the session cookie');
+    assert.match(setCookie, /HttpOnly/i, 'the cookie must be HttpOnly');
+    assert.match(setCookie, /Path=\/api/i, 'the cookie must be scoped to /api');
+    assert.match(setCookie, /SameSite=Lax/i, 'plain HTTP dev gets SameSite=Lax (None needs Secure)');
+    assert.doesNotMatch(setCookie, /Secure/i, 'no Secure flag over plain HTTP (it would break dev)');
+    assert.ok(body.token, 'the token is still returned in the body for API clients');
+    assert.ok(body.user && body.user.email === 'admin@test.demo');
+  });
+
+  it('/me works with the cookie alone — no Authorization header', async () => {
+    const { cookie } = await loginCookie();
+    const me = await api('/api/auth/me', withCookie(cookie));
+    assert.equal(me.status, 200);
+    assert.equal((await me.json()).email, 'admin@test.demo');
+    assert.equal((await api('/api/auth/me')).status, 401, 'no cookie and no token is 401');
+  });
+
+  it('logout with the cookie deletes that session and clears the cookie', async () => {
+    const { cookie } = await loginCookie();
+    // Browsers send Origin on POSTs; the CSRF guard requires it.
+    const out = await api('/api/auth/logout', {
+      method: 'POST',
+      headers: { Cookie: cookie, Origin: 'http://localhost:5173' },
+    });
+    assert.equal(out.status, 200);
+    const cleared = out.headers.get('set-cookie') || '';
+    assert.match(cleared, /rodic_session=;/, 'logout must clear the cookie');
+    assert.equal((await api('/api/auth/me', withCookie(cookie))).status, 401,
+      'the logged-out session must stop working');
+  });
+
+  it('a cookie POST from a foreign origin is rejected (CSRF), and the session survives', async () => {
+    const { cookie } = await loginCookie();
+    const forged = await api('/api/auth/logout', {
+      method: 'POST',
+      headers: { Cookie: cookie, Origin: 'https://evil.example.com' },
+    });
+    assert.equal(forged.status, 403, 'cross-site cookie POST must be rejected');
+    assert.equal((await api('/api/auth/me', withCookie(cookie))).status, 200,
+      'a rejected forgery must not log the user out');
+  });
+
+  it('a cookie POST from an allowed origin succeeds', async () => {
+    const { cookie } = await loginCookie('l1@test.demo');
+    const ok = await api('/api/auth/logout', {
+      method: 'POST',
+      headers: { Cookie: cookie, Origin: 'http://localhost:5173' },
+    });
+    assert.equal(ok.status, 200);
+  });
+
+  it('Bearer tokens still work alongside the cookie', async () => {
+    const t = (await (await tryLogin('admin@test.demo', 'rodic123')).json()).token;
+    assert.equal((await api('/api/auth/me', json('GET', t))).status, 200);
   });
 });

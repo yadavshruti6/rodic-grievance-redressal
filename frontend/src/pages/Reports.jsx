@@ -11,7 +11,7 @@ import {
   LayoutDashboard, FolderOpen, CheckCircle2, AlertTriangle, Clock3,
   Download, FolderKanban, PartyPopper, TrendingUp, BarChart3,
 } from 'lucide-react';
-import { cachedApi, apiUrl, getToken, fmtDate, monthlyTrend, slaCompliance, CATEGORIES } from '../api.js';
+import { cachedApi, apiUrl, fmtDate, monthlyTrend, slaCompliance, CATEGORIES } from '../api.js';
 import {
   Spinner, EmptyState, BarList, BucketChart, LevelBadge, StatusBadge, DonutChart,
   KpiCard, TrendChart, StackedBars, GroupedBars, ComplianceGauge, OfficerComparison, RatingSummary,
@@ -76,7 +76,7 @@ export default function Reports({ onOpen }) {
   const exportRegister = async () => {
     try {
       const res = await fetch(apiUrl('/api/grievances/export.xlsx'), {
-        headers: { Authorization: `Bearer ${getToken()}` },
+        credentials: 'include',
       });
       if (!res.ok) throw new Error(`Export failed (${res.status})`);
       const blob = await res.blob();

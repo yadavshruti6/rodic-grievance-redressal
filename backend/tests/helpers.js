@@ -45,9 +45,18 @@ export async function seedMinimal(pool) {
   await pool.query('INSERT INTO holidays (day, label) VALUES ($1, $2)',
     ['2026-12-07', 'Test holiday']);
   await pool.query(
-    `INSERT INTO routing_rules (category, package_id, level1_officer_id, level2_officer_id, level3_officer_id)
-     VALUES ('payment_delay', $1, $2, $3, $4)`,
+    `INSERT INTO routing_rules (category, package_id, level1_officer_id, level2_officer_id, level3_officer_id, effective_from)
+     VALUES ('payment_delay', $1, $2, $3, $4, '2026-11-01T00:00:00Z')`,
     [pkg.id, ids.l1, ids.l2, ids.l3]);
+  // NOTE (4 Dec 2026): effective_from is set explicitly to 1 Nov 2026,
+  // NOT the now() default. The rule lookup requires
+  // effective_from <= <test clock>, and the suites pin the test clock to
+  // fixed dates (earliest 25 Nov 2026). With the now() default, the rule
+  // was effective only while the real date was before the test clock —
+  // once the real clock passed Fri 4 Dec 17:00 IST (the api.test.js
+  // clock), every grievance create failed with "No routing rule" and
+  // 28 api tests failed. A fixed early effective_from makes the seed
+  // independent of the real date.
   return ids;
 }
 

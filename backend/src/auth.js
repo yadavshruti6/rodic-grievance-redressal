@@ -7,7 +7,12 @@ import { pool } from './db.js';
  *
  * - POST /api/auth/login { email, password } -> { token, user }
  * - Seeded demo password for every user is "rodic123" (bcrypt, demo only).
- * - The token is stored in `sessions` and sent as `Authorization: Bearer <token>`.
+ * - The session token is delivered to browsers as an HttpOnly cookie
+ *   (H-1, 4 Dec 2026) and ALSO returned in the login JSON body for
+ *   non-browser API clients and the automated tests, which keep using
+ *   `Authorization: Bearer <token>`. The browser frontend ignores the
+ *   body token and never writes it to localStorage — the cookie is the
+ *   only session the browser carries.
  * - req.user is attached by `requireAuth`. Role checks live in the routes.
  * - Login attempts are rate-limited in routes/auth.js (5 failures / 15 min
  *   per email+IP -> 429) to stop password guessing against the demo.
@@ -31,6 +36,55 @@ const BCRYPT_ROUNDS = 12;
 
 // The published demo password. New accounts must not reuse it (H-5).
 export const DEMO_PASSWORD = 'rodic123';
+
+/** H-1 (4 Dec 2026): the session cookie name. HttpOnly, so JavaScript
+ * (and therefore any cross-site-scripting payload) cannot read the token.
+ * Path=/api: the cookie is only sent to the API, never to the frontend
+ * origin itself. Max-Age matches the 12 h session row. */
+export const SESSION_COOKIE = 'rodic_session';
+const SESSION_MAX_AGE_MS = 12 * 60 * 60 * 1000;
+
+/**
+ * Cookie flags. On HTTPS the frontend (Vercel) and the API (Render) are
+ * cross-site, so the cookie needs SameSite=None + Secure — browsers
+ * reject SameSite=None without Secure. On plain HTTP (local dev, where
+ * the frontend and API are same-site localhost) SameSite=Lax is enough
+ * and Secure must be off, or the browser would refuse to store it.
+ * `req.secure` is true behind Render's TLS terminator because the app
+ * sets `trust proxy: 1` (see index.js).
+ */
+export function sessionCookieOptions(req) {
+  const isHttps = Boolean(req.secure || req.get('x-forwarded-proto') === 'https');
+  return {
+    httpOnly: true,
+    secure: isHttps,
+    sameSite: isHttps ? 'none' : 'lax',
+    path: '/api',
+    maxAge: SESSION_MAX_AGE_MS,
+  };
+}
+
+export function setSessionCookie(res, token, req) {
+  res.cookie(SESSION_COOKIE, token, sessionCookieOptions(req));
+}
+
+export function clearSessionCookie(res, req) {
+  res.clearCookie(SESSION_COOKIE, sessionCookieOptions(req));
+}
+
+/** Read the session token from the HttpOnly cookie, falling back to the
+ * Authorization header for non-browser API clients and the tests. */
+export function sessionTokenFrom(req) {
+  const cookieHeader = req.headers.cookie || '';
+  for (const part of cookieHeader.split(';')) {
+    const [name, ...rest] = part.trim().split('=');
+    if (name === SESSION_COOKIE && rest.length) {
+      return decodeURIComponent(rest.join('='));
+    }
+  }
+  const header = req.headers.authorization || '';
+  return header.startsWith('Bearer ') ? header.slice(7) : null;
+}
 
 export async function hashPassword(password) {
   return bcrypt.hash(String(password), BCRYPT_ROUNDS);
@@ -109,8 +163,11 @@ export function publicUser(u) {
 }
 
 export async function requireAuth(req, res, next) {
-  const header = req.headers.authorization || '';
-  const token = header.startsWith('Bearer ') ? header.slice(7) : null;
+  // H-1: the session comes from the HttpOnly cookie in browsers, or from
+  // the Authorization header for API clients and tests. req.sessionToken
+  // is the raw token that was used, so /logout can delete exactly that
+  // session row (a cookie session has no Bearer header to read).
+  const token = sessionTokenFrom(req);
   if (!token) return res.status(401).json({ error: 'Missing auth token' });
   const { rows } = await pool.query(
     `SELECT u.* FROM sessions s JOIN users u ON u.id = s.user_id
@@ -119,6 +176,7 @@ export async function requireAuth(req, res, next) {
   );
   if (!rows[0]) return res.status(401).json({ error: 'Invalid or expired token' });
   req.user = rows[0];
+  req.sessionToken = token;
   next();
 }
 

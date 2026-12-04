@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { Sun, Moon, ShieldCheck, UserRound, Building2, LogIn, Mail, Lock, HardHat } from 'lucide-react';
-import { api, setToken, roleLabel } from '../api.js';
+import { api, roleLabel } from '../api.js';
 import { demoEnabled } from '../demo.js';
 
 /**
@@ -55,11 +55,13 @@ export default function Login({ onLogin, theme, onToggleTheme }) {
     setError('');
     setBusy(true);
     try {
-      const { token, user } = await api('/api/auth/login', {
+      // H-1: the login response still carries a token for API clients,
+      // but the browser ignores it — the session arrives as an HttpOnly
+      // cookie, and no token is ever stored in localStorage.
+      const { user } = await api('/api/auth/login', {
         method: 'POST',
         body: { email: email.trim(), password },
       });
-      setToken(token);
       onLogin(user);
     } catch (err) {
       setError(err.message || 'Sign-in failed');

@@ -16,7 +16,16 @@ const API_URL = import.meta.env?.VITE_API_URL || '';
  */
 export const apiUrl = (path) => `${API_URL}${path}`;
 
-let token = localStorage.getItem('rodic_token') || null;
+/**
+ * H-1 (4 Dec 2026): the session is an HttpOnly cookie, not a Bearer
+ * token in localStorage. The browser never sees the token: the server
+ * sets `rodic_session` on login, and every fetch below sends
+ * `credentials: 'include'` so the browser attaches the cookie — even
+ * cross-origin (Vercel frontend → Render API), which is why the server
+ * answers CORS with credentials. A cross-site-scripting flaw can no
+ * longer steal the session, because the cookie is invisible to JS.
+ * File downloads use the same cookie via `credentials: 'include'`.
+ */
 
 /** Last `Date` response header seen from the API — the server's own clock
  * (defect 17: the only server-time source the current API exposes). */
@@ -34,12 +43,15 @@ export function getLastServerTime() { return lastServerTime; }
  * served the PREVIOUS user's role-scoped figures (a contractor saw the
  * admin's global figures, including other companies' grievances, until
  * Refresh was clicked). Two guards now: entries are namespaced by the
- * current session token, AND the whole cache is cleared whenever the
- * token changes (login, logout, user switch). A stale entry can therefore
- * never be served to another user — see frontend/src/api.test.js.
+ * current session user, AND the whole cache is cleared whenever the
+ * session user changes (login, logout, user switch). A stale entry can
+ * therefore never be served to another user — see frontend/src/api.test.js.
+ * (H-1: the namespace used to be the Bearer token; it is now the logged-in
+ * user's id, since the token no longer lives in JavaScript at all.)
  */
+let sessionUserId = null;
 const getCache = new Map(); // namespaced key -> { at, data }
-const cacheKey = (path) => `${token || 'anon'}::${path}`;
+const cacheKey = (path) => `${sessionUserId || 'anon'}::${path}`;
 const cachePath = (key) => key.slice(key.indexOf('::') + 2);
 export function cachedApi(path, ttlMs = 30000) {
   const key = cacheKey(path);
@@ -56,16 +68,20 @@ export function invalidateCache(prefix) {
   }
 }
 
-export function setToken(t) {
-  // A token change means a different session (login / logout / user
-  // switch): drop every cached response with it, so the next user never
-  // sees the previous user's data (fix pass 3).
-  if (t !== token) getCache.clear();
-  token = t;
-  if (t) localStorage.setItem('rodic_token', t);
-  else localStorage.removeItem('rodic_token');
+/**
+ * Tell the client who is signed in (H-1). A session change means a
+ * different user (login / logout / user switch): drop every cached
+ * response with it, so the next user never sees the previous user's data
+ * (fix pass 3). The argument is the user object from /login or /me, or
+ * null on logout. Nothing is persisted — the session itself lives in the
+ * HttpOnly cookie, not here.
+ */
+export function setSessionUser(user) {
+  const id = user ? user.id : null;
+  if (id !== sessionUserId) getCache.clear();
+  sessionUserId = id;
 }
-export function getToken() { return token; }
+export function getSessionUserId() { return sessionUserId; }
 
 /**
  * Fetch the admin config audit trail (fix pass 9). Deliberately NOT
@@ -87,8 +103,10 @@ export const deleteAdminHoliday = (id) => api(`/api/admin/holidays/${id}`, { met
 
 export async function api(path, { method = 'GET', body, form } = {}) {
   const headers = {};
-  if (token) headers.Authorization = `Bearer ${token}`;
-  const opts = { method, headers };
+  // H-1: credentials 'include' sends the HttpOnly session cookie on
+  // every call, including cross-origin. No Authorization header is ever
+  // set — the token is not available to this code at all.
+  const opts = { method, headers, credentials: 'include' };
   if (form) opts.body = form;
   else if (body !== undefined) {
     headers['Content-Type'] = 'application/json';

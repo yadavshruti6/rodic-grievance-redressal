@@ -1,6 +1,6 @@
 import { useEffect, useState, useCallback, useRef } from 'react';
 import { PlusCircle, Download, SearchX } from 'lucide-react';
-import { cachedApi, fmtDay, getToken, apiUrl, buildGrievanceQuery, CATEGORIES, STATUSES } from '../api.js';
+import { cachedApi, fmtDay, apiUrl, buildGrievanceQuery, CATEGORIES, STATUSES } from '../api.js';
 import { EmptyState, StatusBadge, LevelBadge, CategoryLabel, SlaCountdown, DeadlineProgress, SkeletonCard } from '../components.jsx';
 
 // Fix pass 7: the list is paginated (20 rows per page). The demo dataset
@@ -118,7 +118,7 @@ export default function Grievances({ user, preset, onOpen, onNew }) {
   const exportRegister = async () => {
     try {
       const res = await fetch(apiUrl('/api/grievances/export.xlsx'), {
-        headers: { Authorization: `Bearer ${getToken()}` },
+        credentials: 'include',
       });
       if (!res.ok) throw new Error(`Export failed (${res.status})`);
       const blob = await res.blob();

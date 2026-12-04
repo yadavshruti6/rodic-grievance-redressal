@@ -4,7 +4,7 @@ import {
   BarChart3, Map, CalendarDays, Users, ScrollText, Clock3, Menu,
   Moon, Sun, LogOut, Search, Settings,
 } from 'lucide-react';
-import { api, setToken, getToken, roleLabel } from './api.js';
+import { api, setSessionUser, roleLabel } from './api.js';
 import { parseRoute, viewToPath, routeView } from './router.js';
 import { readStoredTheme, writeStoredTheme, toggleTheme } from './theme.js';
 import Login from './pages/Login.jsx';
@@ -108,16 +108,18 @@ export default function App() {
     setView(routeView(parseRoute(window.location.pathname, window.location.search), u));
   }, []);
 
+  // H-1: the session lives in the HttpOnly cookie, so boot always asks
+  // /me — a 401 means no session (the cookie is absent or expired).
   const loadMe = useCallback(async () => {
-    if (!getToken()) { setBooting(false); return; }
     try {
       const me = await api('/api/auth/me');
+      setSessionUser(me);
       setUser(me);
       // Role-gated deep links (e.g. /admin) are clamped once the user is
       // known; an unknown role never renders a blank page.
       applyUrlRoute(me);
     } catch {
-      setToken(null);
+      setSessionUser(null);
       setUser(null);
     } finally {
       setBooting(false);
@@ -127,7 +129,6 @@ export default function App() {
   useEffect(() => { loadMe(); }, [loadMe]);
 
   const refreshUnread = useCallback(async () => {
-    if (!getToken()) return;
     try {
       const { unread: n } = await api('/api/notifications/unread-count');
       setUnread(n);
@@ -173,7 +174,7 @@ export default function App() {
 
   const logout = async () => {
     try { await api('/api/auth/logout', { method: 'POST' }); } catch { /* ignore */ }
-    setToken(null);
+    setSessionUser(null);
     setUser(null);
     setUnread(0);
     setRouteNotice('');
@@ -192,7 +193,7 @@ export default function App() {
   if (!user) {
     // Fix pass 4: a deep link survives sign-in — after login the view
     // comes from the URL the user arrived on, not always the dashboard.
-    return <Login onLogin={(u) => { setUser(u); applyUrlRoute(u); }} theme={theme} onToggleTheme={onToggleTheme} />;
+    return <Login onLogin={(u) => { setSessionUser(u); setUser(u); applyUrlRoute(u); }} theme={theme} onToggleTheme={onToggleTheme} />;
   }
 
   const initials = user.name.split(' ').map((w) => w[0]).slice(0, 2).join('').toUpperCase();

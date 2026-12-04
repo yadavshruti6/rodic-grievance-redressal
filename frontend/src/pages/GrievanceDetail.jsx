@@ -3,7 +3,7 @@ import {
   MessageSquare, Paperclip, ScrollText, X, TrendingUp, CheckCircle2,
   Pause, Play, FilePlus2, Star, AlertTriangle, Lock,
 } from 'lucide-react';
-import { api, cachedApi, invalidateCache, getToken, apiUrl, fmtDate, fmtDay, fmtValue } from '../api.js';
+import { api, cachedApi, invalidateCache, apiUrl, fmtDate, fmtDay, fmtValue } from '../api.js';
 import { isNumericId } from '../router.js';
 import {
   Spinner, EmptyState, StatusBadge, LevelBadge, CategoryLabel, SlaCountdown, ProgressBar,
@@ -97,7 +97,7 @@ export default function GrievanceDetail({ user, id, onBack, onOpen, onNotFound }
     setError('');
     try {
       const res = await fetch(apiUrl(`/api/grievances/attachments/${att.id}/download`), {
-        headers: { Authorization: `Bearer ${getToken()}` },
+        credentials: 'include',
       });
       if (!res.ok) throw new Error(`Preview failed (${res.status})`);
       const blob = await res.blob();
@@ -247,7 +247,7 @@ export default function GrievanceDetail({ user, id, onBack, onOpen, onNotFound }
   const download = async (att) => {
     try {
       const res = await fetch(apiUrl(`/api/grievances/attachments/${att.id}/download`), {
-        headers: { Authorization: `Bearer ${getToken()}` },
+        credentials: 'include',
       });
       if (!res.ok) throw new Error(`Download failed (${res.status})`);
       const blob = await res.blob();
@@ -266,7 +266,7 @@ export default function GrievanceDetail({ user, id, onBack, onOpen, onNotFound }
   const downloadLetter = async () => {
     try {
       const res = await fetch(apiUrl(`/api/grievances/${numericId}/acknowledgement.pdf`), {
-        headers: { Authorization: `Bearer ${getToken()}` },
+        credentials: 'include',
       });
       if (!res.ok) throw new Error(`Download failed (${res.status})`);
       const blob = await res.blob();

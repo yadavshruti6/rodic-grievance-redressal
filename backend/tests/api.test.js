@@ -14,7 +14,7 @@ process.env.DATABASE_URL = 'postgres://rodic:rodic@127.0.0.1:5432/rodic_test_api
 const { testPool, resetDb, seedMinimal, insertGrievance } = await import('./helpers.js');
 const { createApp } = await import('../src/index.js');
 const { setActiveVariant } = await import('../src/variants.js');
-const { computeDeadline, istDateKey } = await import('../src/workingDays.js');
+const { computeDeadline, computeSlaStart, istDateKey } = await import('../src/workingDays.js');
 
 const FRI_1700_IST = '2026-12-04T11:30:00.000Z'; // Friday 17:00 IST
 const TUE_1700_IST = '2026-12-08T11:30:00.000Z'; // Tuesday 17:00 IST
@@ -537,7 +537,13 @@ describe('grievance API', () => {
     // suite's test clock is disabled by the time this test runs, so the
     // reopen happens at real time — same pattern as the variant C test
     // above (istDateKey of the wall clock), not the Fri 4 Dec fixture.
-    const expected = computeDeadline(istDateKey(new Date()), 7, new Set(['2026-12-07']));
+    // NOTE (4 Dec 2026): the window starts at the SLA start date, not
+    // the raw reopen date — computeSlaStart() moves the start to the
+    // next working day after 18:00 IST, exactly as the server's
+    // initialDeadlines() does. The old expectation used the raw date,
+    // so it only passed while the suite ran before 18:00 IST.
+    const expected = computeDeadline(
+      computeSlaStart(new Date(), new Set(['2026-12-07'])), 7, new Set(['2026-12-07']));
     assert.equal(new Date(g.resolve_deadline).toISOString(), expected.toISOString(),
       'core rules: second dispute gets a fresh 7-working-day window at L1');
   });
