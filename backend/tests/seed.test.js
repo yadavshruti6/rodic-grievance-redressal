@@ -26,9 +26,24 @@ import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import pg from 'pg';
 
 process.env.DATABASE_URL =
   'postgres://rodic:rodic@127.0.0.1:5432/rodic_test_seed';
+
+const MAINTENANCE_URL = 'postgres://rodic:rodic@127.0.0.1:5432/postgres';
+
+/** CREATE DATABASE if it does not exist yet (no IF NOT EXISTS in PG). */
+async function ensureDb(name) {
+  const client = new pg.Client({ connectionString: MAINTENANCE_URL });
+  await client.connect();
+  try {
+    const { rows } = await client.query('SELECT 1 FROM pg_database WHERE datname = $1', [name]);
+    if (!rows[0]) await client.query(`CREATE DATABASE "${name}"`);
+  } finally {
+    await client.end();
+  }
+}
 
 const { testPool, resetDb } = await import('./helpers.js');
 const { createApp } = await import('../src/index.js');
@@ -73,6 +88,12 @@ async function login(email, password = 'rodic123') {
 
 describe('production seed + panel scenario step 1', () => {
   before(async () => {
+    // 5 Dec 2026: the test creates its own database (same pattern as
+    // migrate.test.js). CI's "Create test databases" step does not create
+    // rodic_test_seed, so without this the suite failed in CI with
+    // `database "rodic_test_seed" does not exist` (3D000) while passing
+    // locally where the DB already existed.
+    await ensureDb('rodic_test_seed');
     pool = await testPool();
     await resetDb(pool);
     await runSeed();
