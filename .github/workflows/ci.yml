@@ -3,6 +3,7 @@
 # Runs on every push and pull request:
 #   backend:  npm ci + npm test  (Node 20, Postgres 16 service)
 #   frontend: npm ci + npm test + npm run build (Node 20)
+#   e2e:      docker compose up --build + panel scenario (see below)
 #
 # The backend suite needs a Postgres 16 server with one database per
 # integration-test file (see backend/tests/*.js): rodic_test,
@@ -15,6 +16,22 @@
 # GitHub Actions cannot be run locally. The same commands were verified
 # on the 3 Dec 2026 branch: backend 87/87 + frontend 38/38 tests pass
 # and `npm run build` succeeds (see README § Tests).
+#
+# E2E JOB (4 Dec 2026): the assignment's docker-compose e2e point could
+# never be verified on the build VM (no CAP_NET_ADMIN / setns blocked —
+# see hidden_files/rodic-docker-2026-12-04.md), so it runs here instead:
+# GitHub-hosted ubuntu-latest runners have Docker + Compose v2, so the
+# job boots the real stack (db + api + web) and runs the panel scenario
+# from docs/recording-script.md as an API smoke test: raise a grievance
+# as a contractor, acknowledge as the L1 officer, move the test clock
+# past the resolve deadline, run the escalation sweep, verify the case
+# reached Level 2, resolve it, and accept & close as the contractor.
+# There is NO browser-based e2e suite in this repo (no Playwright or
+# Cypress), so the job verifies the full stack over HTTP instead of
+# driving a browser; the web container is checked separately (it serves
+# the SPA and proxies /api to the api container). The job is deliberately
+# independent of the backend/frontend jobs (no `needs:`): a failure in
+# the backend-tests job must not hide or block the e2e verdict.
 name: CI
 
 on:
@@ -90,3 +107,131 @@ jobs:
       - name: Production build
         run: npm run build
         working-directory: frontend
+
+  e2e:
+    name: docker-compose e2e
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    # No `needs:` — independent of backend/frontend so its verdict stands
+    # on its own (the backend-tests job failed in CI on 4 Dec 2026 for a
+    # reason that does not reproduce locally; see run 47360846886).
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Start the stack
+        run: docker compose up -d --build
+
+      - name: Wait for the API
+        run: |
+          for i in $(seq 1 30); do
+            if curl -fsS http://localhost:4000/api/health >/dev/null 2>&1; then
+              echo "API is up after ${i} tries"
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "API did not become healthy within 150s"
+          docker compose ps
+          docker compose logs api
+          exit 1
+
+      - name: Run the panel scenario (API smoke test)
+        # Demo logins (seeded on first boot, password rodic123 for all):
+        # rohan@shakti.demo = contractor, rajesh@rodic.demo = L1 officer,
+        # admin@rodic.demo = admin. Auth uses Bearer tokens from the login
+        # response (the HttpOnly cookie is for browsers only; curl does
+        # not need it). curl + jq are preinstalled on ubuntu-latest.
+        run: |
+          set -euo pipefail
+          API=http://localhost:4000
+          RUN_ID="ci-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+
+          login() { # login <email> -> Bearer token on stdout
+            curl -fsS -X POST "$API/api/auth/login" \
+              -H 'Content-Type: application/json' \
+              -d "{\"email\":\"$1\",\"password\":\"rodic123\"}" | jq -r '.token'
+          }
+          get_grievance() { # get_grievance <id> <token> -> grievance JSON
+            curl -fsS "$API/api/grievances/$1" -H "Authorization: Bearer $2"
+          }
+
+          # 1. API health + seeded demo data
+          curl -fsS "$API/api/health" | jq -e '.ok == true' >/dev/null
+          echo "OK api health"
+          curl -fsS "$API/api/auth/demo-users" \
+            | jq -e '.users | map(.email) | index("admin@rodic.demo") >= 0' >/dev/null
+          echo "OK demo users seeded"
+
+          # 2. Contractor raises a grievance (PKG-1, payment delay)
+          CONTRACTOR_TOKEN=$(login rohan@shakti.demo)
+          PKG_ID=$(curl -fsS "$API/api/packages" -H "Authorization: Bearer $CONTRACTOR_TOKEN" \
+            | jq -r '.[] | select(.code=="PKG-1") | .id')
+          test -n "$PKG_ID" && test "$PKG_ID" != "null" || { echo "PKG-1 not found"; exit 1; }
+          SUBJECT="E2E smoke $RUN_ID - RA Bill 14 pending 45 days"
+          CREATED=$(curl -fsS -X POST "$API/api/grievances" \
+            -H "Authorization: Bearer $CONTRACTOR_TOKEN" -H 'Content-Type: application/json' \
+            -d "{\"package_id\":$PKG_ID,\"category\":\"payment_delay\",\"subject\":\"$SUBJECT\",\"description\":\"E2E smoke-test grievance raised by the CI e2e job.\",\"amount_involved\":950000}")
+          GID=$(echo "$CREATED" | jq -r '.id')
+          echo "$CREATED" | jq -e '.status == "Submitted" and .level == 1' >/dev/null
+          echo "OK grievance $GID raised at level 1 (Submitted)"
+
+          # 3. L1 officer acknowledges it
+          OFFICER_TOKEN=$(login rajesh@rodic.demo)
+          curl -fsS -X POST "$API/api/grievances/$GID/status" \
+            -H "Authorization: Bearer $OFFICER_TOKEN" -H 'Content-Type: application/json' \
+            -d '{"to":"Acknowledged"}' | jq -e '.status == "Acknowledged"' >/dev/null
+          echo "OK acknowledged by L1 officer"
+
+          # 4. Admin moves the test clock past the resolve deadline, then sweeps
+          ADMIN_TOKEN=$(login admin@rodic.demo)
+          DEADLINE=$(get_grievance "$GID" "$ADMIN_TOKEN" | jq -r '.resolve_deadline')
+          PAST=$(date -u -d "$DEADLINE + 1 day" +%Y-%m-%dT%H:%M:%SZ)
+          curl -fsS -X POST "$API/api/admin/test-clock" \
+            -H "Authorization: Bearer $ADMIN_TOKEN" -H 'Content-Type: application/json' \
+            -d "{\"enabled\":true,\"value\":\"$PAST\"}" | jq -e '.enabled == true' >/dev/null
+          echo "OK test clock set past resolve deadline ($DEADLINE -> $PAST)"
+          SWEEP=$(curl -fsS -X POST "$API/api/admin/sweep" -H "Authorization: Bearer $ADMIN_TOKEN")
+          echo "$SWEEP" | jq -e '.escalated | length >= 1' >/dev/null
+          echo "OK sweep escalated: $(echo "$SWEEP" | jq -c '.escalated')"
+          get_grievance "$GID" "$ADMIN_TOKEN" | jq -e '.level == 2' >/dev/null
+          echo "OK grievance is now level 2"
+
+          # 5. Resolve with a written reply, then accept & close as contractor
+          curl -fsS -X POST "$API/api/grievances/$GID/status" \
+            -H "Authorization: Bearer $ADMIN_TOKEN" -H 'Content-Type: application/json' \
+            -d '{"to":"Resolved","reply":"Payment released against RA Bill 14."}' \
+            | jq -e '.status == "Resolved"' >/dev/null
+          echo "OK resolved"
+          curl -fsS -X POST "$API/api/grievances/$GID/status" \
+            -H "Authorization: Bearer $CONTRACTOR_TOKEN" -H 'Content-Type: application/json' \
+            -d '{"to":"Closed"}' | jq -e '.status == "Closed"' >/dev/null
+          echo "OK closed by contractor"
+
+          # 6. Leave the stack clean + dashboard loads for the admin
+          curl -fsS -X POST "$API/api/admin/test-clock" \
+            -H "Authorization: Bearer $ADMIN_TOKEN" -H 'Content-Type: application/json' \
+            -d '{"enabled":false}' | jq -e '.enabled == false' >/dev/null
+          curl -fsS "$API/api/dashboard" -H "Authorization: Bearer $ADMIN_TOKEN" >/dev/null
+          echo "OK test clock reset, dashboard loads"
+          echo "E2E PANEL SCENARIO PASSED"
+
+      - name: Check the web app
+        run: |
+          for i in $(seq 1 12); do
+            if curl -fsS http://localhost:8080/ >/dev/null 2>&1; then break; fi
+            sleep 5
+          done
+          # SPA shell served by nginx, and /api proxied to the api container
+          curl -fsS http://localhost:8080/ | grep -qi "rodic\|<div id=\"root\"" \
+            || { echo "web root did not serve the app shell"; exit 1; }
+          curl -fsS http://localhost:8080/api/health | grep -q '"ok":true' \
+            || { echo "nginx /api proxy did not reach the api container"; exit 1; }
+          echo "OK web app serves the SPA and proxies /api"
+
+      - name: Dump stack logs on failure
+        if: failure()
+        run: docker compose logs --tail=200
+
+      - name: Stop the stack
+        if: always()
+        run: docker compose down -v
