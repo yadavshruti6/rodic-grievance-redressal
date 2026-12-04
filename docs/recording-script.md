@@ -12,7 +12,7 @@ Total target: ~4 minutes.
 - Hover the ageing buckets and the breach-rate bars.
 
 ## 0:20–1:00 — Raise a grievance (contractor view)
-- Sign out, sign in as contractor **Rohan Mehta** (`rohan@shakti.demo`).
+- Sign out, sign in as contractor **Rohan Shakti** (`rohan@shakti.demo`).
 - Click **+ Raise grievance**. Package PKG-1, category **Payment delay**,
   subject "Payment for RA Bill 14 pending 45 days", amount ₹9,50,000.
 - *Say:* "The contractor raises a case in under a minute. Routing is
@@ -49,9 +49,9 @@ Total target: ~4 minutes.
   clock, pause, escalation and audit trail behind every step."
 
 ## 3:40–4:00 — Wrap
-- Show the repo/README and the test run (`npm test` — 85 backend + 19 frontend passing).
-- *Say:* "React, Node.js and PostgreSQL, 101 automated tests, and the four
-  Day-0 variants documented as extension points. Thank you."
+- Show the repo/README and the test run (`npm test` — 137 backend + 46 frontend passing).
+- *Say:* "React, Node.js and PostgreSQL, 183 automated tests, and the four
+  variants built as configurable extension points. Thank you."
 
 ## Recording tips
 - Do the whole run once before recording; re-seed if the data gets messy

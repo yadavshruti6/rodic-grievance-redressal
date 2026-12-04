@@ -1,3 +1,23 @@
+# Rodic grievance redressal — one-command demo stack: db + api + web.
+#
+# WORKER DECISION (3 Dec 2026): there is deliberately NO separate worker
+# service — the `api` process itself is the worker. It runs the escalation
+# sweep on a 60-second in-process timer and again on boot
+# (backend/src/services/escalation.js: startEscalationScheduler), and the
+# sweep is exactly-once by design: one sweeper at a time via a PostgreSQL
+# advisory lock (pg_try_advisory_xact_lock) plus a UNIQUE(grievance_id,
+# from_level) claim per escalation and a conditional breach flip, so a
+# restart re-runs the sweep without duplicating anything. A separate
+# worker would only duplicate that same sweep: as an HTTP caller of
+# POST /api/admin/sweep it would need the api up anyway (no gain), and as
+# a second in-process sweeper it would be the same code behind the same
+# lock (no new guarantee). The production backstop for a sleeping api is
+# the external 5-minute caller hitting POST /api/admin/sweep — see README
+# "Persistent escalation sweep" — not a container in this stack.
+# Verified natively 3 Dec 2026 (Docker itself could not run containers on
+# that VM — see README "One command (Docker)"): test-clock escalation
+# L1→L2→L3→Breached with exactly one row per level, and two sweeps after
+# an api restart recorded nothing new.
 services:
   db:
     image: postgres:16-alpine
